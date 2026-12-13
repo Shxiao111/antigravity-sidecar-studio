@@ -172,11 +172,21 @@
           </button>
           <span id="closeAllHoldHint" class="ws-hold-hint" role="status" aria-live="polite"></span>
         </span>
-        <button id="producedFilterBtn" class="ws-chip-btn" type="button" title="切换显示仅文档或全部修改文件" data-i18n-title="tabs.filterTitle" data-i18n="tabs.docsOnly">仅看文档</button>
+        <button id="producedDrawerBtn" class="ws-chip-btn ws-produced-drawer-btn" type="button" title="查看本对话产生物与关联文件（点击按需打开）" data-i18n-title="tabs.producedBtnTitle" aria-label="对话产物" data-i18n-aria-label="tabs.producedBtn" aria-controls="producedDocsPopover" aria-expanded="false">
+          <span class="ws-chip-icon" data-ws-icon="ui-inbox" data-size="11"></span><span data-i18n="tabs.producedBtn">对话产物</span><span id="producedDocsCountText" class="ws-produced-count is-hidden">0</span><span id="producedDocsDot" class="ws-produced-dot is-hidden" aria-hidden="true"></span>
+        </button>
       </div>
       <!-- 已打开标签页速查面板 -->
       <div id="openTabsPopover" class="ws-tabs-popover is-hidden" role="dialog" aria-label="已打开标签页速查" data-i18n-aria-label="tabs.findDialog">
         <div id="openTabsPopoverList" class="ws-tabs-popover-list" role="listbox"></div>
+      </div>
+      <!-- 对话产生物按需面板 -->
+      <div id="producedDocsPopover" class="ws-tabs-popover ws-produced-popover is-hidden" role="dialog" aria-label="本对话产生物" data-i18n-aria-label="tabs.producedDialog">
+        <div class="ws-produced-popover-header">
+          <span class="ws-produced-popover-title" data-i18n="tabs.producedDialog">本对话产生物</span>
+          <button id="producedFilterBtn" class="ws-chip-btn" type="button" title="切换显示仅文档或全部修改文件" data-i18n-title="tabs.filterTitle" data-i18n="tabs.docsOnly">仅看文档</button>
+        </div>
+        <div id="producedDocsPopoverList" class="ws-tabs-popover-list" role="listbox"></div>
       </div>
     </section>
 
@@ -639,6 +649,7 @@
   <script src="/hold-confirm.js"></script>
   <script src="/trajectory-view.js"></script>
   <script src="/compact-chrome.js"></script>
+  <script src="/tab-sessions-ui.js"></script>
   <script src="/revision-store.js"></script>
   <script src="/diff-engine.js"></script>
   <script src="/app.js"></script>

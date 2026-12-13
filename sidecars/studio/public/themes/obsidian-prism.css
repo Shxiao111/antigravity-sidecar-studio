@@ -383,7 +383,7 @@
 }
 
 :root[data-skin="prism"] :is(
-  .ws-img-button, .ws-video-btn, :where(#toggleTreeBtn, #toggleIgnoredBtn, #producedFilterBtn)
+  .ws-img-button, .ws-video-btn, :where(#toggleTreeBtn, #toggleIgnoredBtn, #producedFilterBtn, #producedDrawerBtn)
 ).is-active {
   background: var(--ws-primary-soft);
   border-color: var(--prism-active-ring);
@@ -391,7 +391,7 @@
 }
 
 :root[data-skin="prism"] :is(
-  .ws-doc-pill, .ws-img-button, .ws-video-btn, :where(#toggleTreeBtn, #toggleIgnoredBtn, #producedFilterBtn)
+  .ws-doc-pill, .ws-img-button, .ws-video-btn, :where(#toggleTreeBtn, #toggleIgnoredBtn, #producedFilterBtn, #producedDrawerBtn)
 ).is-active {
   box-shadow: var(--prism-top-edge), var(--prism-active-glow);
 }
@@ -402,7 +402,7 @@
 
 :root[data-skin="prism"] :is(
   .ws-doc-pill, .ws-sheet-tab, .ws-img-button, .ws-video-btn,
-  :where(#toggleTreeBtn, #toggleIgnoredBtn, #producedFilterBtn)
+  :where(#toggleTreeBtn, #toggleIgnoredBtn, #producedFilterBtn, #producedDrawerBtn)
 ).is-active {
   animation: wsPrismActiveHighlight var(--prism-dur-spring) var(--prism-ease-spring);
 }
@@ -1167,7 +1167,7 @@
   }
 }
 
-:root[data-skin="prism"] :is(.ws-tabs-popover-search, .ws-staged-header, .ws-staged-footer, .ws-modal-footer) {
+:root[data-skin="prism"] :is(.ws-tabs-popover-search, .ws-produced-popover-header, .ws-staged-header, .ws-staged-footer, .ws-modal-footer) {
   background: var(--prism-card-sheen) var(--ws-card);
 }
 

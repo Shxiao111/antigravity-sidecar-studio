@@ -61,6 +61,7 @@ import {
   registerAllStaticAssets,
   STATIC_MIME_TYPES,
 } from './lib/static-registry.mjs';
+import { registerWorkspaceTabsRoutes, TabSessionStore } from './lib/tab-sessions.mjs';
 import {
   extractProducedDocs,
   readFullTranscriptStep,
@@ -250,6 +251,7 @@ export function createStudioServer({
     ...(updaterOptions || {}),
   });
   const uiPrefs = new UiPrefsStore({ dataDir: resolvedDataDir });
+  const tabSessions = new TabSessionStore({ dataDir: resolvedDataDir });
 
   const staticInfo = registerAllStaticAssets(app, ResponseClass, studioDir);
   const dynamicVendorDirHandler =
@@ -594,6 +596,17 @@ export function createStudioServer({
     },
     'GET'
   );
+
+  registerWorkspaceTabsRoutes({
+    app,
+    ResponseClass,
+    security,
+    tabSessions,
+    appDataDir,
+    assertWorkspaceGen,
+    jsonResponse,
+    handleApiError,
+  });
 
   // GET /api/file/stat?path=...
   app.api(
@@ -1317,6 +1330,7 @@ export function createStudioServer({
     converter,
     updater,
     uiPrefs,
+    tabSessions,
     staticInfo,
     close: async () => {
       watcher.closeAll();

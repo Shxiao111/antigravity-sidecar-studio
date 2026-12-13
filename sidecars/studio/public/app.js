@@ -99,10 +99,15 @@
     pollTimers: [],
     producedDocs: [],
     producedOnlyDocs: true,
-    seenProducedPaths: new Set(),
+    producedBaselineReady: false,
+    producedLastConvId: '',
+    seenProducedVersions: new Map(), // pathKey -> mtimeMs
+    hasUnreadProduced: false,
     openTabs: [],
-    dismissedPaths: new Map(),
-    hasUserClosedAll: false,
+    tabsHydratedWorkspaceKey: '',
+    tabsHydrateSeq: 0,
+    tabsSaveTimer: null,
+    tabsDirtyBeforeHydration: false,
     hasInitialFileParam: false,
     capabilities: {},
     conversationId:
@@ -456,6 +461,7 @@
   function openAppearancePopover() {
     if (state.updateModalOpen) return;
     closeOpenTabsPopover();
+    closeProducedDocsPopover();
     closeStagedPopover();
     motionClose($('treeContextMenu'));
     motionClose($('tabContextMenu'));
@@ -843,27 +849,8 @@
     renderWelcomeRecents(rootItems);
   }
 
-  function renderWelcomeRecents(rootItems) {
-    const wrap = $('welcomeRecentDocs');
-    if (!wrap || state.activeFile) return;
-    const docs = rootItems.filter(
-      (i) => !i.isDir && ['docx', 'xlsx', 'pptx', 'pdf', 'markdown', 'html'].includes(i.category)
-    );
-    wrap.innerHTML = '';
-    for (const doc of docs.slice(0, 6)) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ws-doc-pill';
-      const ic = document.createElement('span');
-      ic.className = 'ws-pill-icon';
-      ic.innerHTML = getFileIcon(doc, { size: 15 });
-      const lbl = document.createElement('span');
-      lbl.className = 'ws-doc-pill-name';
-      lbl.textContent = doc.name;
-      btn.append(ic, lbl);
-      btn.addEventListener('click', () => openFilePreview(doc));
-      wrap.appendChild(btn);
-    }
+  function renderWelcomeRecents(rootItems = null) {
+    tabSessionsCtrl?.renderWelcomeRecents(rootItems);
   }
 
   async function reloadExpandedDirs() {
@@ -908,6 +895,7 @@
     state.contextTarget = item;
     motionClose($('tabContextMenu'));
     closeOpenTabsPopover();
+    closeProducedDocsPopover();
     closeStagedPopover();
     closeAppearancePopover();
     const menu = $('treeContextMenu');
@@ -923,6 +911,9 @@
     motionClose($('tabContextMenu'));
     if (!e.target.closest('#openTabsPopover, #openTabsPickerBtn')) {
       closeOpenTabsPopover();
+    }
+    if (!e.target.closest('#producedDocsPopover, #producedDrawerBtn')) {
+      closeProducedDocsPopover();
     }
     const path = e.composedPath();
     if (state.stagedPopoverOpen && !path.includes($('stagedCommentsPopover')) && !path.includes($('stagedCommentsBtn')) && !path.includes($('collapsedStagedBtn'))) {
@@ -1060,12 +1051,6 @@
     return isWin ? norm.toLowerCase() : norm;
   }
 
-  function isPathDismissed(doc) {
-    const dismissedMtime = state.dismissedPaths.get(pathKey(doc?.path));
-    if (dismissedMtime === undefined) return false;
-    return Math.floor(doc?.mtimeMs || 0) <= dismissedMtime;
-  }
-
   function upsertOpenTab(file) {
     if (!file?.path) return;
     const key = pathKey(file.path);
@@ -1155,7 +1140,10 @@
     state.loadedBaseSig = state.observedDiskSig = file.version || (file.mtimeMs == null ? '' : `${Math.floor(file.mtimeMs)}:${file.size || 0}`);
   }
 
-  async function openFilePreview(file, { preserveState = false, skipDirtyCheck = false } = {}) {
+  async function openFilePreview(
+    file,
+    { preserveState = false, skipDirtyCheck = false, persist = true } = {}
+  ) {
     if (!file?.path) return;
 
     if (!skipDirtyCheck && state.activeController?.isDirty?.()) {
@@ -1166,9 +1154,14 @@
     const openSeq = ++state.previewOpenSeq;
     file = { ...file };
 
-    state.dismissedPaths.delete(pathKey(file.path));
-    state.hasUserClosedAll = false;
+    const targetKey = pathKey(file.path);
+    const prevActiveKey = pathKey(state.activeFile?.path);
+    const hadTab = state.openTabs.some((t) => pathKey(t.path) === targetKey);
     upsertOpenTab(file);
+    if (targetKey) {
+      const prevSeen = state.seenProducedVersions.get(targetKey) ?? -1;
+      state.seenProducedVersions.set(targetKey, Math.max(prevSeen, Math.floor(file.mtimeMs || 0)));
+    }
 
     const prevState =
       preserveState && state.activeFile && pathKey(state.activeFile.path) === pathKey(file.path) && state.activeController?.getState
@@ -1206,6 +1199,9 @@
     syncChromeCollapseUi();
     setFileBase(file);
     global.WSDiffReview?.reset?.();
+    if (persist && (!preserveState || !hadTab || prevActiveKey !== targetKey)) {
+      scheduleSaveWorkspaceTabs();
+    }
 
     $('previewHeader').classList.remove('is-hidden');
     const previewFileIcon = $('previewFileIcon');
@@ -2059,6 +2055,7 @@
   function openStagedPopover() {
     if (!state.stagedComments.length) return;
     closeOpenTabsPopover();
+    closeProducedDocsPopover();
     closeAppearancePopover();
     motionClose($('treeContextMenu'));
     motionClose($('tabContextMenu'));
@@ -2167,13 +2164,68 @@
     closeStagedPopover();
   });
 
-  // ---------- Open Documents Tab Strip & Polling ----------
+  // ---------- Open Documents Tab Strip, Produced Popover & Workspace Persistence ----------
+  const tabSessionsCtrl = global.WSModules?.createTabSessionsController?.({
+    state,
+    $,
+    t,
+    pathKey,
+    getFileIcon,
+    apiFetch,
+    getJson,
+    postJson,
+    isMotionOverlayOpen,
+    motionOpen,
+    motionClose,
+    openFilePreview,
+    closePreviewToEmpty,
+    renderProducedStrip,
+    switchMode,
+    showToast,
+    closeOtherPopovers: () => {
+      closeOpenTabsPopover();
+      closeStagedPopover();
+      closeAppearancePopover();
+      motionClose($('treeContextMenu'));
+      motionClose($('tabContextMenu'));
+    },
+  });
+
+  function computeWorkspaceKey(roots = state.roots) {
+    return tabSessionsCtrl?.computeWorkspaceKey(roots) || '';
+  }
+
+  function flushWorkspaceTabsSave(opts) {
+    return tabSessionsCtrl ? tabSessionsCtrl.flushWorkspaceTabsSave(opts) : Promise.resolve();
+  }
+
+  function scheduleSaveWorkspaceTabs() {
+    tabSessionsCtrl?.scheduleSaveWorkspaceTabs();
+  }
+
+  function hydrateWorkspaceTabs(opts) {
+    return tabSessionsCtrl ? tabSessionsCtrl.hydrateWorkspaceTabs(opts) : Promise.resolve();
+  }
+
+  function isProducedDocsPopoverOpen() {
+    return Boolean(tabSessionsCtrl?.isProducedDocsPopoverOpen());
+  }
+
+  function closeProducedDocsPopover() {
+    tabSessionsCtrl?.closeProducedDocsPopover();
+  }
+
+  function renderProducedDocsPopoverList() {
+    tabSessionsCtrl?.renderProducedDocsPopoverList();
+  }
+
+  function toggleProducedDocsPopover() {
+    tabSessionsCtrl?.toggleProducedDocsPopover();
+  }
+
   function getVisibleTabDocs() {
-    const filteredProduced = state.producedOnlyDocs
-      ? state.producedDocs.filter((d) => d.isDoc)
-      : state.producedDocs;
     const producedByKey = new Map();
-    for (const d of filteredProduced) {
+    for (const d of state.producedDocs) {
       producedByKey.set(pathKey(d.path), d);
     }
 
@@ -2182,7 +2234,7 @@
 
     for (const tab of state.openTabs) {
       const k = pathKey(tab.path);
-      if (seenKeys.has(k) || isPathDismissed(tab)) continue;
+      if (!k || seenKeys.has(k)) continue;
       const latestProduced = producedByKey.get(k);
       const item = latestProduced
         ? {
@@ -2196,17 +2248,10 @@
       merged.push(item);
     }
 
-    for (const doc of filteredProduced) {
-      const k = pathKey(doc.path);
-      if (seenKeys.has(k) || isPathDismissed(doc)) continue;
-      seenKeys.add(k);
-      merged.push(doc);
-    }
-
     return merged;
   }
 
-  function closePreviewToEmpty() {
+  function closePreviewToEmpty({ persist = true } = {}) {
     ++state.previewOpenSeq;
     if (state.activeController?.destroy) {
       try {
@@ -2224,7 +2269,6 @@
     syncChromeCollapseUi();
     setFileBase();
     global.WSDiffReview?.reset?.();
-    state.hasUserClosedAll = true;
 
     $('previewHeader').classList.add('is-hidden');
     $('previewEngineBadge').classList.add('is-hidden');
@@ -2242,20 +2286,8 @@
     const welcome = previewEmptyTemplate.cloneNode(true);
     stage.replaceChildren(welcome);
     global.WSIcons?.hydrate?.(welcome);
-    const rootItems = state.activeRoot ? state.dirCache.get(state.activeRoot) || [] : [];
-    renderWelcomeRecents(rootItems);
-  }
-
-  function getDismissMtime(doc) {
-    const key = pathKey(doc?.path);
-    const matchingProduced = key
-      ? state.producedDocs.find((p) => pathKey(p.path) === key)
-      : null;
-    const mtime = Math.max(
-      Math.floor(doc?.mtimeMs || 0),
-      Math.floor(matchingProduced?.mtimeMs || 0)
-    );
-    return mtime > 0 ? mtime : Math.floor(Date.now());
+    renderWelcomeRecents();
+    if (persist) scheduleSaveWorkspaceTabs();
   }
 
   async function closeTab(doc) {
@@ -2270,7 +2302,6 @@
       if (!ok) return;
     }
 
-    state.dismissedPaths.set(key, getDismissMtime(doc));
     state.openTabs = state.openTabs.filter((t) => pathKey(t.path) !== key);
 
     const remaining = getVisibleTabDocs();
@@ -2278,11 +2309,12 @@
       if (remaining.length > 0) {
         const nextIdx = Math.min(closedIdx >= 0 ? closedIdx : 0, remaining.length - 1);
         const nextDoc = remaining[nextIdx];
-        state.seenProducedPaths.add(nextDoc.path);
-        openFilePreview(nextDoc, { skipDirtyCheck: true });
+        await openFilePreview(nextDoc, { skipDirtyCheck: true });
         return;
       }
       closePreviewToEmpty();
+    } else {
+      scheduleSaveWorkspaceTabs();
     }
     renderProducedStrip();
   }
@@ -2304,16 +2336,11 @@
       const closedKeys = new Set();
       for (const doc of docsToClose) {
         const key = pathKey(doc?.path);
-        if (!key) continue;
-        state.dismissedPaths.set(key, getDismissMtime(doc));
-        closedKeys.add(key);
+        if (key) closedKeys.add(key);
       }
       if (state.activeFile?.path) {
         const activeKey = pathKey(state.activeFile.path);
-        if (activeKey) {
-          state.dismissedPaths.set(activeKey, getDismissMtime(state.activeFile));
-          closedKeys.add(activeKey);
-        }
+        if (activeKey) closedKeys.add(activeKey);
       }
 
       state.openTabs = [];
@@ -2321,7 +2348,7 @@
       if (state.activeFile) {
         closePreviewToEmpty();
       } else {
-        state.hasUserClosedAll = true;
+        scheduleSaveWorkspaceTabs();
       }
 
       renderProducedStrip();
@@ -2356,18 +2383,16 @@
       const closedKeys = new Set();
       for (const d of toClose) {
         const k = pathKey(d?.path);
-        if (!k) continue;
-        state.dismissedPaths.set(k, getDismissMtime(d));
-        closedKeys.add(k);
+        if (k) closedKeys.add(k);
       }
 
-      state.dismissedPaths.delete(keepKey);
       state.openTabs = state.openTabs.filter((t) => pathKey(t.path) === keepKey);
 
       renderProducedStrip();
       if (activeWillClose || !state.activeFile) {
-        state.seenProducedPaths.add(keepDoc.path);
         await openFilePreview(keepDoc, { skipDirtyCheck: true });
+      } else {
+        scheduleSaveWorkspaceTabs();
       }
       if (closedKeys.size > 0) {
         showToast(t('tabs.closedOthers', { count: closedKeys.size }), 1800);
@@ -2404,17 +2429,16 @@
       const closedKeys = new Set();
       for (const d of toClose) {
         const k = pathKey(d?.path);
-        if (!k) continue;
-        state.dismissedPaths.set(k, getDismissMtime(d));
-        closedKeys.add(k);
+        if (k) closedKeys.add(k);
       }
 
       state.openTabs = state.openTabs.filter((t) => !closedKeys.has(pathKey(t.path)));
 
       renderProducedStrip();
       if (activeWillClose) {
-        state.seenProducedPaths.add(anchorDoc.path);
         await openFilePreview(anchorDoc, { skipDirtyCheck: true });
+      } else {
+        scheduleSaveWorkspaceTabs();
       }
       if (closedKeys.size > 0) {
         showToast(t('tabs.closedRight', { count: closedKeys.size }), 1800);
@@ -2493,7 +2517,6 @@
       });
 
       const openDoc = () => {
-        state.seenProducedPaths.add(doc.path);
         closeOpenTabsPopover();
         switchMode('workbench');
         openFilePreview(doc);
@@ -2522,6 +2545,7 @@
     }
     const docs = getVisibleTabDocs();
     if (!docs.length) return;
+    closeProducedDocsPopover();
     closeStagedPopover();
     closeAppearancePopover();
     motionClose($('treeContextMenu'));
@@ -2540,6 +2564,7 @@
     if (!menu) return;
     motionClose($('treeContextMenu'));
     closeOpenTabsPopover();
+    closeProducedDocsPopover();
     closeStagedPopover();
     closeAppearancePopover();
 
@@ -2601,6 +2626,9 @@
     if (isOpenTabsPopoverOpen()) {
       renderOpenTabsPopoverList();
     }
+    if (isProducedDocsPopoverOpen()) {
+      renderProducedDocsPopoverList();
+    }
 
     const closeAllWrap = $('closeAllTabsWrap');
     const closeAllBtn = $('closeAllTabsBtn');
@@ -2618,12 +2646,9 @@
 
     listEl.innerHTML = '';
     if (!docs.length) {
-      const hasHiddenNonDocProduced =
-        state.producedOnlyDocs &&
-        state.producedDocs.some((d) => !d.isDoc && !isPathDismissed(d));
       const empty = document.createElement('span');
       empty.className = 'ws-produced-empty';
-      empty.textContent = hasHiddenNonDocProduced ? t('tabs.docsHidden') : t('tabs.empty');
+      empty.textContent = t('tabs.empty');
       listEl.appendChild(empty);
       return;
     }
@@ -2634,13 +2659,12 @@
     for (const doc of docs) {
       const docKey = pathKey(doc.path);
       const isActive = Boolean(activeKey) && activeKey === docKey;
-      const isUnseen = !state.seenProducedPaths.has(doc.path) && !isActive;
 
       const tab = document.createElement('div');
       tab.setAttribute('role', 'tab');
       tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
       tab.tabIndex = 0;
-      tab.className = `ws-doc-pill ${isActive ? 'is-active' : ''} ${isUnseen ? 'is-new' : ''}`;
+      tab.className = `ws-doc-pill ${isActive ? 'is-active' : ''}`;
       tab.title = `${doc.relPath || doc.path} (${doc.sourceTool || t('tabs.openDocs')})`;
 
       const ic = document.createElement('span');
@@ -2663,7 +2687,6 @@
       });
 
       const activate = () => {
-        state.seenProducedPaths.add(doc.path);
         switchMode('workbench');
         openFilePreview(doc);
       };
@@ -2693,11 +2716,24 @@
     }
   }
 
-  $('producedFilterBtn').addEventListener('click', () => {
+  $('producedFilterBtn')?.addEventListener('click', () => {
     state.producedOnlyDocs = !state.producedOnlyDocs;
     $('producedFilterBtn').textContent = state.producedOnlyDocs ? t('tabs.docsOnly') : t('tabs.allFiles');
     $('producedFilterBtn').classList.toggle('is-active', !state.producedOnlyDocs);
-    renderProducedStrip();
+    renderProducedDocsPopoverList();
+  });
+
+  $('producedDrawerBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleProducedDocsPopover();
+  });
+
+  $('producedDocsPopover')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeProducedDocsPopover();
+      $('producedDrawerBtn')?.focus();
+    }
   });
 
   $('openTabsPickerBtn')?.addEventListener('click', (e) => {
@@ -2747,35 +2783,15 @@
         state.conversationId = data.conversationId;
         if (state.stagedStorageKeyLoaded !== getStagedStorageKey()) loadStagedComments();
       }
-      const nextDocs = data.docs || [];
-      const wasEmpty = state.producedDocs.length === 0;
-      state.producedDocs = nextDocs;
-
-      for (const doc of nextDocs) {
-        const key = pathKey(doc.path);
-        const dismissedMtime = state.dismissedPaths.get(key);
-        if (dismissedMtime !== undefined && Math.floor(doc.mtimeMs || 0) > dismissedMtime) {
-          state.dismissedPaths.delete(key);
-        }
+      const nextDocs = Array.isArray(data.docs) ? data.docs : [];
+      const convId = String(data.conversationId || state.conversationId || '');
+      if (tabSessionsCtrl) {
+        tabSessionsCtrl.onProducedDocsPolled(nextDocs, convId);
+      } else {
+        state.producedDocs = nextDocs;
       }
-
-      const activeProduced = nextDocs.filter((d) => !isPathDismissed(d));
-      const qs = new URLSearchParams(location.search);
-      const hasInitialFile =
-        state.hasInitialFileParam || Boolean(qs.get('file') || qs.get('uri') || qs.get('path'));
-      if (!state.activeFile && !state.hasUserClosedAll && !hasInitialFile && activeProduced.length > 0) {
-        const target = state.producedOnlyDocs
-          ? activeProduced.find((d) => d.isDoc)
-          : activeProduced.find((d) => d.isDoc) || activeProduced[0];
-        if (target) {
-          state.seenProducedPaths.add(target.path);
-          await openFilePreview(target);
-          return;
-        }
-      }
-
-      if (wasEmpty && nextDocs.length > 0 && state.activeFile) {
-        state.seenProducedPaths.add(state.activeFile.path);
+      if (!state.activeFile) {
+        renderWelcomeRecents();
       }
       renderProducedStrip();
     } catch {}
@@ -2854,6 +2870,12 @@
     if (nextKey === state.lastRegisteredUrisKey) return;
     state.lastRegisteredUrisKey = nextKey;
     const regSeq = ++state.workspaceRegSeq;
+    const prevRoots = state.roots;
+    const hadPreviousRoots = prevRoots.length > 0;
+
+    if (hadPreviousRoots && tabSessionsCtrl?.hasPendingSave()) {
+      await flushWorkspaceTabsSave();
+    }
 
     try {
       const res = await postJson('/api/workspace/register', {
@@ -2868,6 +2890,9 @@
       const roots = res.roots || [];
       const rootsChanged = roots.length !== state.roots.length
         || roots.some((root, i) => pathKey(root.path) !== pathKey(state.roots[i].path));
+      const prevWsKey = computeWorkspaceKey(state.roots);
+      const nextWsKey = computeWorkspaceKey(roots);
+      const workspaceChanged = prevWsKey !== nextWsKey;
       state.roots = roots;
       if (rootsChanged) {
         for (const file of [...state.openTabs, state.activeFile]) {
@@ -2900,6 +2925,15 @@
       if (state.activeRoot) sel.value = state.activeRoot;
 
       await reloadExpandedDirs();
+      if (workspaceChanged || state.tabsHydratedWorkspaceKey !== nextWsKey) {
+        const qs = new URLSearchParams(location.search);
+        const hasInitialFile =
+          state.hasInitialFileParam || Boolean(qs.get('file') || qs.get('uri') || qs.get('path'));
+        await hydrateWorkspaceTabs({
+          hadPreviousRoots: hadPreviousRoots && workspaceChanged,
+          skipAutoOpenActive: !hadPreviousRoots && hasInitialFile,
+        });
+      }
       await pollProducedDocs();
     } catch (err) {
       if (regSeq === state.workspaceRegSeq) {
@@ -3758,6 +3792,9 @@
     );
 
     global.addEventListener('pagehide', () => {
+      if (tabSessionsCtrl?.hasPendingSave()) {
+        flushWorkspaceTabsSave({ keepalive: true });
+      }
       global.removeEventListener('popstate', onPopState);
       for (const id of state.pollTimers) clearInterval(id);
       state.pollTimers = [];

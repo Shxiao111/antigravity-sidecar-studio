@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 
 import {
+  buildWorkspaceKey,
+  TabSessionStore,
+} from '../lib/tab-sessions.mjs';
+import {
   DEFAULT_UI_PREFS,
   normalizeStoredUiPrefs,
   UiPrefsStore,
@@ -297,6 +301,43 @@ export async function runUpdaterAndPrefsProperties(baseSeed) {
     assert.deepEqual(store.load(), DEFAULT_UI_PREFS);
     writeFileSync(store.getFilePath(), '{corrupt', 'utf8');
     assert.deepEqual(store.load(), DEFAULT_UI_PREFS);
+
+    const tabsDir = join(tmp, 'tabs');
+    mkdirSync(tabsDir, { recursive: true });
+    const tabStore = new TabSessionStore({ dataDir: tabsDir, maxTabs: 5, maxWorkspaces: 4 });
+    suite.forAll(
+      'TabSessionStore preserves permutation-invariant workspace keys, dedupe, and caps',
+      Arb.record({
+        roots: Arb.array(Arb.elements(['/ws/alpha', '/ws/beta/', '/ws/gamma', '/ws/delta']), { minLen: 1, maxLen: 3 }),
+        tabs: Arb.array(
+          Arb.elements([
+            '/ws/alpha/a.md',
+            '/ws/alpha/b.md',
+            '/ws/alpha/c.md',
+            '/ws/alpha/d.md',
+            '/ws/alpha/e.md',
+            '/ws/alpha/f.md',
+            '/ws/beta/x.md',
+          ]),
+          { minLen: 0, maxLen: 8 }
+        ),
+        pickActive: Arb.elements([true, false]),
+      }),
+      ({ roots, tabs, pickActive }) => {
+        const reversed = [...roots].reverse();
+        assert.equal(buildWorkspaceKey(roots), buildWorkspaceKey(reversed));
+        const activePath = tabs.length && pickActive ? tabs[0] : '/elsewhere/missing.md';
+        const saved = tabStore.save(roots, { tabs, activePath });
+        assert.ok(saved.tabs.length <= 5);
+        assert.equal(new Set(saved.tabs).size, saved.tabs.length);
+        if (saved.activePath) assert.ok(saved.tabs.includes(saved.activePath));
+        const loaded = tabStore.get(reversed);
+        assert.equal(loaded.found, true);
+        assert.deepEqual(loaded.tabs, saved.tabs);
+        assert.equal(loaded.activePath, saved.activePath);
+      },
+      { runs: 60 }
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

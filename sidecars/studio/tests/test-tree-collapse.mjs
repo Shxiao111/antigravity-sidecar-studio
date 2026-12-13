@@ -69,6 +69,7 @@ async function withStudio({ width = 520, stored = {}, deepLink = false, media = 
       '/api/health': { vendorReady: false },
       '/api/update/status': { success: true, autoCheck: false },
       '/api/workspace/register': { roots: [root] },
+      '/api/workspace/tabs': { success: true, workspaceKey: '/workspace', tabs: [], activePath: '', found: false },
       '/api/workspace/tree': { items: [file, folder] },
       '/api/doc/produced': { success: true, docs: [] },
       '/api/file/stat': { success: true, exists: true, ...file },
@@ -95,7 +96,7 @@ async function withStudio({ width = 520, stored = {}, deepLink = false, media = 
     };
     const iconScripts = Array.from(document.head.querySelectorAll('script[src^="/icons"]'),
       (script) => script.getAttribute('src').slice(1));
-    for (const name of ['i18n.js', 'shared.js', ...iconScripts, 'compact-chrome.js']) {
+    for (const name of ['i18n.js', 'shared.js', ...iconScripts, 'compact-chrome.js', 'tab-sessions-ui.js']) {
       evaluate(readPublic(name), name);
     }
     const iconBootstrap = Array.from(document.body.querySelectorAll('script:not([src])'))

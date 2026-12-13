@@ -4,6 +4,14 @@
 
 All notable changes to Sidecar Studio (`antigravity-sidecar-studio`) are documented here. Prebuilt offline archives and SHA-256 checksums for each release are available on [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases).
 
+## [v1.6.4](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.4) (2026-12-13)
+
+- **Fix auto-loading conversation artifacts into tabs, tab resurrection on edits, and active file hijacking (Issue #10)**:
+  - **Decoupled open tabs from conversation artifacts**: The top tab strip now displays only files explicitly opened by the user (via the file tree, `sidecar://?file=` links, `Ctrl+K`, the welcome screen, or the Chat Files popover). Conversation artifacts are no longer auto-merged into the tab strip, closed tabs no longer resurrect when files change on disk, and polling no longer auto-opens files over the preview stage.
+  - **Non-intrusive Chat Files popover & grouped welcome entries**: Replaced the old `Docs Only` tab-strip filter button with an on-demand **Chat Files (`N`)** popover (with built-in `Docs Only / All Files` filtering, `Open` badges, and a lightweight unread dot that appears only for new/updated artifacts during an active session and clears when opened). Opening Sidecar Studio with no restored active tab and no `?file=` parameter now stays on the welcome screen, displaying grouped **Conversation Files** and **Workspace Documents** quick pills.
+  - **Server-side workspace-scoped tab persistence**: Added `lib/tab-sessions.mjs` (atomic `dataDir/tab-sessions.json` storage) and `GET/POST /api/workspace/tabs` keyed by normalized workspace root sets so open tabs and active files survive sidecar restarts and port changes. Persists workspace files only (excluding temporary external grants and `brain/<convId>` artifacts), silently prunes deleted files with active-tab fallback on restore, preserves restored tabs while activating `?file=` deep links, switches tab sessions on live workspace changes while preserving dirty unsaved editors, and enforces 30-tab / 30-workspace LRU bounds plus hydration-race protection.
+  - **Tests**: Added `tests/test-tab-sessions-api.mjs`, `tests/test-tab-sessions-ui.mjs` (store unit tests, `/api/workspace/tabs` API tests, and JSDOM regressions for Issue #10), plus property-based tests for `TabSessionStore`.
+
 ## [v1.6.3](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.3) (2026-12-12)
 
 - **Sandboxed offline HTML preview and source toggle (Issue #9)**:

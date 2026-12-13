@@ -4,6 +4,14 @@
 
 本文件记录 Sidecar Studio（`antigravity-sidecar-studio`）所有正式版本的主要变更。各版本离线整合包与 SHA-256 校验信息请前往对应的 [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases) 页面获取。
 
+## [v1.6.4](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.4) (2026-12-13)
+
+- **修复标签栏自动灌入对话产生物、关闭后复活与重载顶替问题（Issue #10）**：
+  - **标签栏与对话产生物彻底解耦**：顶部标签栏仅管理用户显式打开的文件（通过文件树、`sidecar://?file=` 链接、`Ctrl+K`、欢迎页或「对话产物」弹窗），不再将整段对话提及/读取/修改的所有文件自动合并进标签栏，也不再因文件被修改而复活已关闭标签或自动抢占预览区。
+  - **非侵入式「对话产物」入口与欢迎页分组**：标签栏右侧原「仅看文档」按钮升级为「对话产物 (`N`)」按需弹窗（内置「仅看文档 / 全部文件」切换与「已打开」标记，会话运行期出现新/更新产物时仅亮轻量圆点提示，点开弹窗消点、点击条目才打开）；无激活标签且无 `?file=` 时默认停留欢迎页，并分组展示「本对话产物」与「工作区文档」快捷入口。
+  - **服务端按工作区持久化标签页状态**：新增 `lib/tab-sessions.mjs`（`dataDir/tab-sessions.json` 原子写入）与 `GET/POST /api/workspace/tabs`，按工作区根路径集合隔离保存已打开标签与激活文件（跨重启/换端口不丢失）；仅落盘工作区内真实文件（跳过工作区外临时授权与 `brain/<convId>` 产物），恢复时静默跳过已删文件并兜底回退激活项；`?file=` 深链优先激活目标并保留原有标签，运行中切换工作区自动切换目标工作区标签并保护未保存编辑；内置单工作区上限 30 标签、LRU 最多 30 工作区及 hydration 防覆盖保护。
+  - **测试覆盖**：新增 `tests/test-tab-sessions-api.mjs`、`tests/test-tab-sessions-ui.mjs`（`TabSessionStore` 单测、`/api/workspace/tabs` 集成测试、Issue #10 完整 JSDOM 前端回归测试）与属性测试覆盖。
+
 ## [v1.6.3](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.3) (2026-12-12)
 
 - **新增 HTML 离线沙箱预览与源码切换支持（Issue #9）**：
