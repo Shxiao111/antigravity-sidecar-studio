@@ -4,7 +4,7 @@
   <p><strong>Bring a full offline document workbench into the Google Antigravity global sidebar</strong></p>
   <p>
     <a href="https://github.com/burnerous/antigravity-sidecar-studio/releases/latest">
-      <img src="https://img.shields.io/badge/Release-v1.6.3-3b82f6?style=flat-square" alt="Release" />
+      <img src="https://img.shields.io/badge/Release-v1.6.4-3b82f6?style=flat-square" alt="Release" />
     </a>
     <a href="./LICENSE">
       <img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License" />
@@ -84,7 +84,7 @@ All core rendering and editing engines are bundled locally with zero external CD
 
 The offline bundle pre-packages all pure-JS frontend dependencies, works across Windows / macOS / Linux, and requires no `npm install`.
 
-1. Download `antigravity-sidecar-studio-v1.6.3-offline.zip` from the [Releases page](https://github.com/burnerous/antigravity-sidecar-studio/releases/latest).
+1. Download `antigravity-sidecar-studio-v1.6.4-offline.zip` from the [Releases page](https://github.com/burnerous/antigravity-sidecar-studio/releases/latest).
 2. Extract it into the Antigravity global plugins directory:
    - **Windows**: `%USERPROFILE%\.gemini\config\plugins\`
    - **macOS / Linux**: `~/.gemini/config/plugins/`
@@ -110,8 +110,8 @@ The offline bundle pre-packages all pure-JS frontend dependencies, works across 
    ```powershell
    $pluginsDir = Join-Path $env:USERPROFILE ".gemini\config\plugins"
    New-Item -ItemType Directory -Force -Path $pluginsDir | Out-Null
-   $zipPath = Join-Path $env:TEMP "antigravity-sidecar-studio-v1.6.3-offline.zip"
-   Invoke-WebRequest -Uri "https://github.com/burnerous/antigravity-sidecar-studio/releases/latest/download/antigravity-sidecar-studio-v1.6.3-offline.zip" -OutFile $zipPath
+   $zipPath = Join-Path $env:TEMP "antigravity-sidecar-studio-v1.6.4-offline.zip"
+   Invoke-WebRequest -Uri "https://github.com/burnerous/antigravity-sidecar-studio/releases/latest/download/antigravity-sidecar-studio-v1.6.4-offline.zip" -OutFile $zipPath
    Expand-Archive -Path $zipPath -DestinationPath $pluginsDir -Force
    Remove-Item $zipPath -Force
    ```
@@ -122,7 +122,7 @@ The offline bundle pre-packages all pure-JS frontend dependencies, works across 
    PLUGINS_DIR="$HOME/.gemini/config/plugins"
    mkdir -p "$PLUGINS_DIR"
    curl -fsSL -o /tmp/antigravity-sidecar-studio.zip \
-     "https://github.com/burnerous/antigravity-sidecar-studio/releases/latest/download/antigravity-sidecar-studio-v1.6.3-offline.zip"
+     "https://github.com/burnerous/antigravity-sidecar-studio/releases/latest/download/antigravity-sidecar-studio-v1.6.4-offline.zip"
    unzip -oq /tmp/antigravity-sidecar-studio.zip -d "$PLUGINS_DIR"
    rm -f /tmp/antigravity-sidecar-studio.zip
    ```
