@@ -57,6 +57,13 @@
     let chunkRenderRaf = null;
     let renderSeq = 0;
     let visible = false;
+    let destroyed = false;
+    let hasLoaded = false;
+    let needsRender = false;
+    let refreshInFlight = false;
+    let inFlightConvId = null;
+    let queuedRefreshMode = null;
+    let pendingScrollStep = null;
     const fullCache = new Map();
     const openDetailsKeys = new Set(); // 记录已展开折叠框的 key，避免单卡替换或刷新后丢失展开状态
 
@@ -102,86 +109,72 @@
       return step._searchHay;
     }
 
-    function matchesFilter(step) {
-      if (activeFilter === 'user' && step.kind !== 'user') return false;
-      if (activeFilter === 'assistant' && step.kind !== 'assistant') return false;
-      if (activeFilter === 'thinking' && !step.thinking) return false;
-      if (activeFilter === 'tools' && !(step.tool_calls?.length || step.kind === 'tool_result')) return false;
-      if (activeFilter === 'error' && step.kind !== 'error') return false;
+    const mk = (tag, cls) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      return el;
+    };
 
-      if (searchQuery) {
-        const q = searchQuery.toLowerCase();
-        if (!getSearchHaystack(step).includes(q)) return false;
-      }
-      return true;
+    function matchesFilter(step) {
+      if (
+        (activeFilter === 'user' && step.kind !== 'user') ||
+        (activeFilter === 'assistant' && step.kind !== 'assistant') ||
+        (activeFilter === 'thinking' && !step.thinking) ||
+        (activeFilter === 'tools' && !(step.tool_calls?.length || step.kind === 'tool_result')) ||
+        (activeFilter === 'error' && step.kind !== 'error')
+      ) return false;
+      return !searchQuery || getSearchHaystack(step).includes(searchQuery.toLowerCase());
     }
 
     function updateBadge() {
       const count = steps.length;
-      if (count > 0) {
-        badgeEl.textContent = String(count);
-        badgeEl.classList.remove('is-hidden');
-      } else {
-        badgeEl.classList.add('is-hidden');
-      }
+      badgeEl.classList.toggle('is-hidden', count <= 0);
+      if (count > 0) badgeEl.textContent = String(count);
       if (lastBadgeCount !== null && count !== lastBadgeCount && count > 0) {
         global.WSPrismMotion?.popBadge?.(badgeEl);
       }
       lastBadgeCount = count;
     }
 
-    // 按需挂载折叠卡片正文：默认仅渲染 <summary>，用户真正点开时才生成正文节点与格式化 JSON
     function createLazyDetails({ detailKey, iconName, labelText, getBodyText }) {
-      const det = document.createElement('details');
-      det.className = 'ws-step-details';
-
-      const sum = document.createElement('summary');
+      const det = mk('details', 'ws-step-details');
+      const sum = mk('summary');
       sum.innerHTML = `${iconHtml(iconName, 13)}<span>${escapeHtml(labelText)}</span>`;
       det.appendChild(sum);
-
       let bodyEl = null;
-      const ensureBodyMounted = () => {
+      const mountBody = () => {
         if (bodyEl) return;
-        bodyEl = document.createElement('div');
-        bodyEl.className = 'ws-step-details-body';
+        bodyEl = mk('div', 'ws-step-details-body');
         bodyEl.textContent = getBodyText();
         det.appendChild(bodyEl);
       };
-
       if (openDetailsKeys.has(detailKey)) {
         det.open = true;
-        ensureBodyMounted();
+        mountBody();
       }
-
       det.addEventListener('toggle', () => {
         if (det.open) {
           openDetailsKeys.add(detailKey);
-          ensureBodyMounted();
+          mountBody();
         } else {
           openDetailsKeys.delete(detailKey);
         }
       });
-
       return det;
     }
 
     function renderStepCard(step) {
-      const card = document.createElement('article');
-      card.className = `ws-step-card kind-${step.kind}`;
+      const card = mk('article', `ws-step-card kind-${step.kind}`);
       card.dataset.stepIndex = String(step.step_index);
 
-      const head = document.createElement('div');
-      head.className = 'ws-step-head';
-
-      const meta = document.createElement('div');
-      meta.className = 'ws-step-meta';
+      const head = mk('div', 'ws-step-head');
+      const meta = mk('div', 'ws-step-meta');
       const roleInfo = ROLE_META[step.kind] || { icon: 'ui-gear', label: step.type };
       meta.innerHTML = `<span class="ws-step-idx">#${step.step_index}</span>
         <span class="ws-step-role">${iconHtml(roleInfo.icon, 12)}<span>${escapeHtml(roleInfo.label)}</span></span>
         ${step.status ? `<span class="ws-step-time">${escapeHtml(step.status)}</span>` : ''}`;
 
-      const time = document.createElement('span');
-      time.className = 'ws-step-time';
+      const time = mk('span', 'ws-step-time');
       time.textContent = fmtClock(step.created_at);
       time.title = step.created_at || '';
 
@@ -194,57 +187,48 @@
 
       if (thinkingText) {
         const heading = step.thinkingHeading ? ` · ${step.thinkingHeading}` : '';
-        card.appendChild(
-          createLazyDetails({
-            detailKey: `${step.step_index}:thinking`,
-            iconName: 'ui-thinking',
-            labelText: t('trajectory.thinkingHeading', { heading }),
-            getBodyText: () => thinkingText,
-          })
-        );
+        card.appendChild(createLazyDetails({
+          detailKey: `${step.step_index}:thinking`,
+          iconName: 'ui-thinking',
+          labelText: t('trajectory.thinkingHeading', { heading }),
+          getBodyText: () => thinkingText,
+        }));
       }
 
       if (step.tool_calls?.length) {
         step.tool_calls.forEach((tc, tcIdx) => {
-          card.appendChild(
-            createLazyDetails({
-              detailKey: `${step.step_index}:tc:${tcIdx}`,
-              iconName: 'ui-tool',
-              labelText: tc.summary || tc.name,
-              getBodyText: () => JSON.stringify(tc.args || {}, null, 2),
-            })
-          );
+          card.appendChild(createLazyDetails({
+            detailKey: `${step.step_index}:tc:${tcIdx}`,
+            iconName: 'ui-tool',
+            labelText: tc.summary || tc.name,
+            getBodyText: () => JSON.stringify(tc.args || {}, null, 2),
+          }));
         });
       }
 
       if (step.kind === 'tool_result' && contentText) {
-        card.appendChild(
-          createLazyDetails({
-            detailKey: `${step.step_index}:tool_result`,
-            iconName: 'ui-inbox',
-            labelText: t('trajectory.resultLength', { count: contentText.length }),
-            getBodyText: () => contentText,
-          })
-        );
+        card.appendChild(createLazyDetails({
+          detailKey: `${step.step_index}:tool_result`,
+          iconName: 'ui-inbox',
+          labelText: t('trajectory.resultLength', { count: contentText.length }),
+          getBodyText: () => contentText,
+        }));
       } else if (contentText) {
-        const body = document.createElement('div');
-        body.className = 'ws-step-body';
+        const body = mk('div', 'ws-step-body');
         body.textContent = contentText;
         card.appendChild(body);
       }
 
       if (step.error) {
-        const errDiv = document.createElement('div');
-        errDiv.className = 'ws-step-body';
+        const errDiv = mk('div', 'ws-step-body');
         errDiv.style.color = 'var(--ws-danger)';
         errDiv.textContent = step.error;
         card.appendChild(errDiv);
       }
 
       if (step.hasFull && !fullDetail) {
-        const btn = document.createElement('button');
+        const btn = mk('button', 'ws-chip-btn');
         btn.type = 'button';
-        btn.className = 'ws-chip-btn';
         btn.style.marginTop = '6px';
         btn.innerHTML = `${iconHtml('ui-expand', 12)}<span>${escapeHtml(t('trajectory.loadFull', { fields: step.truncated_fields.join(', ') }))}</span>`;
         btn.addEventListener('click', async () => {
@@ -253,25 +237,16 @@
           const reqConvId = resolvedConvId || getConversationId() || '';
           try {
             const r = await apiFetch(
-              `/api/transcript/full?conversationId=${encodeURIComponent(
-                reqConvId
-              )}&stepIndex=${step.step_index}`,
+              `/api/transcript/full?conversationId=${encodeURIComponent(reqConvId)}&stepIndex=${step.step_index}`,
               { method: 'GET' }
             );
             const json = await r.json();
             const returnedConv = json?.detail?.conversationId || reqConvId;
-            if (resolvedConvId && returnedConv !== resolvedConvId) {
-              return;
-            }
+            if (resolvedConvId && returnedConv !== resolvedConvId) return;
             if (json?.success && json.detail) {
               putFullCache(resolvedConvId, step.step_index, json.detail);
-              // 仅原地替换当前这一张步骤卡片，保留其余卡片 DOM 与折叠展开状态
               card.replaceWith(renderStepCard(step));
-              showToast?.(
-                json.detail.fromFullFile
-                  ? t('trajectory.fullFromFile')
-                  : t('trajectory.fullLoaded')
-              );
+              showToast?.(json.detail.fromFullFile ? t('trajectory.fullFromFile') : t('trajectory.fullLoaded'));
             } else {
               btn.textContent = t('trajectory.fullMissing');
             }
@@ -309,11 +284,9 @@
       updateBadge();
 
       if (!filtered.length) {
-        const empty = document.createElement('div');
-        empty.className = 'ws-traj-empty';
-        empty.textContent = steps.length
-          ? t('trajectory.noMatches')
-          : t('trajectory.empty');
+        if (canResolvePending()) pendingScrollStep = null;
+        const empty = mk('div', 'ws-traj-empty');
+        empty.textContent = steps.length ? t('trajectory.noMatches') : t('trajectory.empty');
         listEl.appendChild(empty);
         return;
       }
@@ -325,14 +298,18 @@
       }
       listEl.appendChild(frag);
 
+      const finishScroll = () => {
+        if (consumePending()) return;
+        if (scrollBottom && followToggleEl?.checked) listEl.scrollTop = listEl.scrollHeight;
+      };
+
       if (firstEnd >= filtered.length) {
-        if (scrollBottom && followToggleEl?.checked) {
-          listEl.scrollTop = listEl.scrollHeight;
-        }
+        finishScroll();
         return;
       }
 
-      // 超长会话分批挂载剩余步骤，避免一次性创建数万 DOM 节点卡死主线程
+      if (pendingMatchesConv() && tryFocusStepCard(pendingScrollStep)) pendingScrollStep = null;
+
       let cursor = firstEnd;
       const mountNextBatch = () => {
         if (seq !== renderSeq) {
@@ -341,19 +318,15 @@
         }
         const batchEnd = Math.min(cursor + NEXT_BATCH_SIZE, filtered.length);
         const batchFrag = document.createDocumentFragment();
-        for (let i = cursor; i < batchEnd; i++) {
-          batchFrag.appendChild(renderStepCard(filtered[i]));
-        }
+        for (let i = cursor; i < batchEnd; i++) batchFrag.appendChild(renderStepCard(filtered[i]));
         listEl.appendChild(batchFrag);
         cursor = batchEnd;
-
+        if (pendingMatchesConv() && tryFocusStepCard(pendingScrollStep)) pendingScrollStep = null;
         if (cursor < filtered.length) {
           chunkRenderRaf = global.requestAnimationFrame(mountNextBatch);
         } else {
           chunkRenderRaf = null;
-          if (scrollBottom && followToggleEl?.checked) {
-            listEl.scrollTop = listEl.scrollHeight;
-          }
+          finishScroll();
         }
       };
       chunkRenderRaf = global.requestAnimationFrame(mountNextBatch);
@@ -367,74 +340,120 @@
         return;
       }
       const matching = newSteps.filter(matchesFilter);
-      if (!matching.length) return;
-      const emptyEl = listEl.querySelector('.ws-traj-empty');
-      if (emptyEl) emptyEl.remove();
-
+      if (!matching.length) {
+        consumePending();
+        return;
+      }
+      listEl.querySelector('.ws-traj-empty')?.remove();
       const frag = document.createDocumentFragment();
-      for (const s of matching) {
-        frag.appendChild(renderStepCard(s));
-      }
+      for (const s of matching) frag.appendChild(renderStepCard(s));
       listEl.appendChild(frag);
-      if (scrollBottom && followToggleEl?.checked) {
-        listEl.scrollTop = listEl.scrollHeight;
+      if (consumePending()) return;
+      if (scrollBottom && followToggleEl?.checked) listEl.scrollTop = listEl.scrollHeight;
+    }
+
+    function pendingMatchesConv() {
+      if (pendingScrollStep == null || queuedRefreshMode) return false;
+      const reqConv = getConversationId() || '';
+      return !reqConv || resolvedConvId === reqConv;
+    }
+
+    function canResolvePending() {
+      return chunkRenderRaf === null && pendingMatchesConv();
+    }
+
+    function consumePending() {
+      if (!canResolvePending()) return false;
+      const hit = tryFocusStepCard(pendingScrollStep);
+      pendingScrollStep = null;
+      return hit;
+    }
+
+    function syncConvLabel(count) {
+      if (!resolvedConvId) {
+        convLabelEl.textContent = t('trajectory.noActive');
+        return;
       }
+      const tag = convSource === 'host' ? t('trajectory.current') : t('trajectory.latest');
+      convLabelEl.textContent = t('trajectory.conversationSummary', { label: tag, id: resolvedConvId.slice(0, 8), count });
+      convLabelEl.title = resolvedConvId;
     }
 
     async function refresh({ force = false } = {}) {
+      if (destroyed) return;
+      if (refreshInFlight) {
+        if (force) queuedRefreshMode = 'force';
+        else if (!queuedRefreshMode) queuedRefreshMode = 'normal';
+        return;
+      }
+      refreshInFlight = true;
+      const convParam = getConversationId() || '';
+      inFlightConvId = convParam;
       try {
-        const convParam = getConversationId() || '';
-        const afterLine = force ? 0 : steps.length;
-        const sigParam = force ? '' : sig;
         const r = await apiFetch(
-          `/api/transcript/steps?conversationId=${encodeURIComponent(
-            convParam
-          )}&afterLine=${afterLine}&sig=${encodeURIComponent(sigParam)}&force=${force ? '1' : '0'}`,
+          `/api/transcript/steps?conversationId=${encodeURIComponent(convParam)}&afterLine=${force ? 0 : steps.length}&sig=${encodeURIComponent(force ? '' : sig)}&force=${force ? '1' : '0'}`,
           { method: 'GET' }
         );
-        if (!r.ok) return;
+        if (destroyed || !r.ok) {
+          if (!queuedRefreshMode) pendingScrollStep = null;
+          return;
+        }
         const data = await r.json();
-        if (!data?.success) return;
+        if (destroyed || !data?.success) {
+          if (!queuedRefreshMode) pendingScrollStep = null;
+          return;
+        }
 
+        hasLoaded = true;
         const nextConvId = data.conversationId || '';
         const convChanged = nextConvId !== lastConvId;
-        if (convChanged || force) {
-          fullCache.clear();
-          if (convChanged) {
-            openDetailsKeys.clear();
-            steps = [];
-            sig = '';
-          }
+        if (convChanged || force) fullCache.clear();
+        if (convChanged) {
+          openDetailsKeys.clear();
+          steps = [];
+          sig = '';
         }
         lastConvId = nextConvId;
         resolvedConvId = nextConvId;
         convSource = data.source || '';
-        if (resolvedConvId) {
-          const tag = convSource === 'host' ? t('trajectory.current') : t('trajectory.latest');
-          convLabelEl.textContent = t('trajectory.conversationSummary', { label: tag, id: resolvedConvId.slice(0, 8), count: steps.length || data.totalLines || 0 });
-          convLabelEl.title = resolvedConvId;
-        } else {
-          convLabelEl.textContent = t('trajectory.noActive');
-        }
+        syncConvLabel(steps.length || data.totalLines || 0);
 
-        if (data.unchanged && !convChanged) return;
+        if (data.unchanged && !convChanged) {
+          consumePending();
+          return;
+        }
         sig = data.sig || '';
+        const canRender = visible || pendingScrollStep != null;
 
         if (data.reset || convChanged) {
           fullCache.clear();
           steps = data.steps || [];
-          renderAll({ scrollBottom: true });
+          needsRender = !canRender;
+          if (canRender) renderAll({ scrollBottom: true });
         } else if (Array.isArray(data.steps) && data.steps.length > 0) {
           steps.push(...data.steps);
-          // 轮询仅追加新增步骤，不重建已有卡片 DOM
-          appendSteps(data.steps, { scrollBottom: true });
+          if (!canRender) needsRender = true;
+          else if (needsRender) {
+            needsRender = false;
+            renderAll({ scrollBottom: true });
+          } else {
+            appendSteps(data.steps, { scrollBottom: true });
+          }
+        } else {
+          consumePending();
         }
-        if (resolvedConvId) {
-          const tag = convSource === 'host' ? t('trajectory.current') : t('trajectory.latest');
-          convLabelEl.textContent = t('trajectory.conversationSummary', { label: tag, id: resolvedConvId.slice(0, 8), count: steps.length });
-        }
+        syncConvLabel(steps.length);
       } catch (err) {
-        console.warn('Transcript poll failed:', err);
+        if (!queuedRefreshMode) pendingScrollStep = null;
+        if (!destroyed) console.warn('Transcript poll failed:', err);
+      } finally {
+        refreshInFlight = false;
+        inFlightConvId = null;
+        const nextMode = queuedRefreshMode;
+        queuedRefreshMode = null;
+        if (!destroyed && nextMode && (visible || pendingScrollStep != null)) {
+          void refresh({ force: nextMode === 'force' });
+        }
       }
     }
 
@@ -468,29 +487,54 @@
       visible = Boolean(v);
       if (visible) {
         if (!wasVisible) global.WSPrismMotion?.syncContainer?.(filterChipsEl, { snap: true });
+        if (needsRender) {
+          needsRender = false;
+          renderAll({ scrollBottom: true });
+        }
         refresh();
         if (!pollTimer) {
           pollTimer = setInterval(() => {
             if (visible) refresh();
           }, 2500);
         }
-      } else if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = null;
+      } else {
+        queuedRefreshMode = null;
+        pendingScrollStep = null;
+        if (chunkRenderRaf !== null) {
+          cancelChunkRender();
+          needsRender = true;
+        }
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
       }
     }
 
-    refresh();
-
-    function scrollToStep(index) {
+    function tryFocusStepCard(index) {
       const card = listEl.querySelector(`[data-step-index="${+index}"]`);
-      if (!card) {
-        if (chunkRenderRaf) requestAnimationFrame(() => scrollToStep(index));
-        return;
-      }
+      if (!card) return false;
       card.scrollIntoView({ behavior: 'smooth', block: 'center' });
       card.classList.add('is-v2-flash');
       setTimeout(() => card.classList.remove('is-v2-flash'), 900);
+      return true;
+    }
+
+    function scrollToStep(index) {
+      const target = Number(index);
+      if (destroyed || !Number.isFinite(target)) return;
+      const reqConv = getConversationId() || '';
+      const convSynced = hasLoaded && (!reqConv || reqConv === resolvedConvId);
+      if (!refreshInFlight && convSynced && tryFocusStepCard(target)) {
+        pendingScrollStep = null;
+        return;
+      }
+      pendingScrollStep = target;
+      if (!refreshInFlight) {
+        void refresh();
+      } else if (!queuedRefreshMode && inFlightConvId !== reqConv) {
+        queuedRefreshMode = 'normal';
+      }
     }
     listEl.onwsstep = scrollToStep;
     return {
@@ -498,6 +542,9 @@
       setVisible,
       refresh,
       destroy: () => {
+        destroyed = true;
+        queuedRefreshMode = null;
+        pendingScrollStep = null;
         if (pollTimer) clearInterval(pollTimer);
         if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
         cancelChunkRender();

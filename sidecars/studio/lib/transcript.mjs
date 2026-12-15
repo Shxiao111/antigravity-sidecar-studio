@@ -5,6 +5,7 @@ import {
   statSync,
 } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { clearConversationIdCache, resolveConversationId } from './conversation-id.mjs';
 import {
   CONV_ID_RE,
   isUnderRoot,
@@ -22,9 +23,8 @@ import {
 } from './transcript-jsonl.mjs';
 import { classifyFile, isPreviewableCategory, isPreviewableDocOrMedia } from './workspace.mjs';
 
-export { parseJsonlLines };
+export { clearConversationIdCache, parseJsonlLines, resolveConversationId };
 
-const UUID_FILE_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(?:lock|pbtxt)$/i;
 const WIN_PATH_RE = /([A-Za-z]:\\[^\s"'`<>|*?]+?\.[A-Za-z0-9]{1,10})/g;
 const UNIX_OR_URI_PATH_RE = /file:\/\/\/[^\s"'`<>)]+/gi;
 const WRITE_TOOLS = new Set([
@@ -47,68 +47,6 @@ export function unquoteArg(val) {
     }
   }
   return s;
-}
-
-export function resolveConversationId(appDataDir, requestedId = '') {
-  const req = String(requestedId || '').trim();
-  if (req) {
-    if (!CONV_ID_RE.test(req)) {
-      return { conversationId: '', source: 'invalid', exists: false };
-    }
-    const logs = join(appDataDir, 'brain', req, '.system_generated', 'logs', 'transcript.jsonl');
-    const dir = join(appDataDir, 'brain', req);
-    return {
-      conversationId: req,
-      source: 'host',
-      exists: existsSync(logs) || existsSync(dir),
-    };
-  }
-
-  if (process.env.ANTIGRAVITY_DISABLE_CONV_DISCOVERY === '1') {
-    return { conversationId: '', source: 'none', exists: false };
-  }
-
-  const candidates = [];
-  for (const [sub, ext, priority] of [
-    ['presence', '.lock', 2],
-    ['annotations', '.pbtxt', 1],
-  ]) {
-    const dir = join(appDataDir, sub);
-    if (!existsSync(dir)) continue;
-    try {
-      for (const entry of readdirSync(dir)) {
-        if (!entry.endsWith(ext)) continue;
-        const m = UUID_FILE_RE.exec(entry);
-        if (!m) continue;
-        try {
-          const st = statSync(join(dir, entry));
-          candidates.push({ id: m[1], mtimeMs: st.mtimeMs, priority });
-        } catch {}
-      }
-    } catch {}
-  }
-
-  const brainRoot = join(appDataDir, 'brain');
-  if (existsSync(brainRoot)) {
-    try {
-      for (const id of readdirSync(brainRoot)) {
-        if (!CONV_ID_RE.test(id)) continue;
-        const tPath = join(brainRoot, id, '.system_generated', 'logs', 'transcript.jsonl');
-        if (!existsSync(tPath)) continue;
-        try {
-          const st = statSync(tPath);
-          candidates.push({ id, mtimeMs: st.mtimeMs, priority: 3 });
-        } catch {}
-      }
-    } catch {}
-  }
-
-  if (!candidates.length) {
-    return { conversationId: '', source: 'none', exists: false };
-  }
-
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || b.priority - a.priority);
-  return { conversationId: candidates[0].id, source: 'fallback', exists: true };
 }
 
 function getTranscriptFile(appDataDir, convId, full = false) {
