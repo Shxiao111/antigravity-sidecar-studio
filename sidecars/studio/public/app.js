@@ -1938,18 +1938,76 @@
     }
   }
 
-  function formatStagedCommentsMessage(items, overallNote = '') {
+  function formatStagedCommentsMessage(items, overallNote = '', snapshotMap = null) {
     const header = t('staged.promptHeader', { count: items.length });
     const note = overallNote.trim();
     const noteLine = note ? t('staged.promptInstructions', { note }) : '';
+    let snapshotSection = '';
+    if (snapshotMap && snapshotMap.size > 0) {
+      const snapLines = [t('region.snapshotSectionHeader', null, 'Annotated reference images (numbers match items below):')];
+      for (const snap of snapshotMap.values()) {
+        const nums = Array.isArray(snap.numbers) && snap.numbers.length
+          ? snap.numbers.map((n) => `#${n}`).join(', ')
+          : '';
+        snapLines.push(
+          t(
+            'region.snapshotSectionItem',
+            { slide: (snap.slideIndex ?? 0) + 1, numbers: nums, path: snap.path },
+            `- Slide ${(snap.slideIndex ?? 0) + 1}${nums ? ` (${nums})` : ''}: ${snap.path}`
+          )
+        );
+      }
+      snapshotSection = `\n\n${snapLines.join('\n')}`;
+    }
     const blocks = items.map((item, idx) => {
       const pathLabel = item.file.relPath || item.file.path || item.file.name || t('quote.unknownDocument');
       const loc = item.locationLabel ? ` [${item.locationLabel}]` : '';
       const quoted = item.text.split(/\r?\n/).map((line) => `> ${line}`).join('\n');
       const comment = item.comment.trim() || t('staged.defaultComment');
-      return t('staged.promptNote', { index: idx + 1, file: pathLabel, location: loc, excerpt: quoted, comment });
+      const displayIdx = Number.isInteger(item._displayIndex) ? item._displayIndex : idx + 1;
+      return t('staged.promptNote', { index: displayIdx, file: pathLabel, location: loc, excerpt: quoted, comment });
     });
-    return `${header}${noteLine}\n\n${blocks.join('\n\n')}`;
+    return `${header}${noteLine}${snapshotSection}\n\n${blocks.join('\n\n')}`;
+  }
+
+  const stagedChangeListeners = new Set();
+
+  function notifyStagedCommentsChange() {
+    for (const listener of Array.from(stagedChangeListeners)) {
+      try {
+        listener(state.stagedComments);
+      } catch {}
+    }
+  }
+
+  function onStagedCommentsChange(listener) {
+    if (typeof listener !== 'function') return () => {};
+    stagedChangeListeners.add(listener);
+    return () => stagedChangeListeners.delete(listener);
+  }
+
+  function updateStagedComment(id, patch = {}) {
+    if (!id || !patch || typeof patch !== 'object') return null;
+    const item = state.stagedComments.find((entry) => entry.id === id);
+    if (!item) return null;
+    if (typeof patch.text === 'string' && patch.text.trim()) item.text = patch.text;
+    if (typeof patch.comment === 'string') item.comment = patch.comment;
+    if (typeof patch.locationLabel === 'string') item.locationLabel = patch.locationLabel;
+    if (patch.anchor !== undefined) item.anchor = patch.anchor;
+    saveStagedComments();
+    renderStagedCommentsUi();
+    return item;
+  }
+
+  function removeStagedComment(id) {
+    if (!id) return false;
+    const prevLen = state.stagedComments.length;
+    state.stagedComments = state.stagedComments.filter((entry) => entry.id !== id);
+    if (state.stagedComments.length === prevLen) return false;
+    saveStagedComments();
+    renderStagedCommentsUi();
+    if (!state.stagedComments.length) closeStagedPopover();
+    return true;
   }
 
   let stagedClearArmed = false;
@@ -1996,6 +2054,7 @@
       empty.className = 'ws-staged-empty';
       empty.textContent = t('staged.empty');
       list.appendChild(empty);
+      notifyStagedCommentsChange();
       return;
     }
 
@@ -2015,10 +2074,26 @@
       source.textContent = `${item.file.relPath || item.file.name || t('staged.document')}${location}`;
       source.title = source.textContent;
       source.disabled = !item.file.path;
-      source.addEventListener('click', () => {
+      source.addEventListener('click', async () => {
         closeStagedPopover();
         if (state.mode !== 'workbench') switchMode('workbench');
-        openFilePreview({ ...item.file });
+        const alreadyActive =
+          state.activeFile?.path &&
+          pathKey(state.activeFile.path) === pathKey(item.file.path) &&
+          !state.activeFile.awaitingExternalAuth;
+        if (alreadyActive && item.anchor) {
+          state.activeController?.jumpToAnchor?.({ ...item.anchor, annotationId: item.id });
+          return;
+        }
+        await openFilePreview({ ...item.file });
+        if (
+          item.anchor &&
+          state.activeFile?.path &&
+          pathKey(state.activeFile.path) === pathKey(item.file.path) &&
+          !state.activeFile.awaitingExternalAuth
+        ) {
+          state.activeController?.jumpToAnchor?.({ ...item.anchor, annotationId: item.id });
+        }
       });
 
       const remove = document.createElement('button');
@@ -2046,10 +2121,12 @@
       input.addEventListener('input', () => {
         item.comment = input.value;
         saveStagedComments();
+        notifyStagedCommentsChange();
       });
       card.append(head, excerpt, input);
       list.appendChild(card);
     });
+    notifyStagedCommentsChange();
   }
 
   function openStagedPopover() {
@@ -2087,12 +2164,12 @@
   function stageComment(input) {
     if (state.stagedComments.length >= MAX_STAGED_COMMENTS) {
       showToast(t('staged.limit', { limit: MAX_STAGED_COMMENTS }));
-      return;
+      return null;
     }
     const item = normalizeStagedItem(input);
     if (!item) {
       showToast(t('quote.selectContent'));
-      return;
+      return null;
     }
     state.stagedComments.push(item);
     saveStagedComments();
@@ -2103,8 +2180,9 @@
     btn.classList.remove('is-pulse');
     void btn.offsetWidth;
     btn.classList.add('is-pulse');
-    btn.focus();
+    if (!input?.noFocus) btn.focus();
     showToast(t('staged.added', { count: state.stagedComments.length }));
+    return item;
   }
 
   function toggleStagedPopover() {
@@ -2145,10 +2223,20 @@
     const btn = e.currentTarget;
     const noteInput = $('stagedCommentsNote');
     const note = noteInput.value;
-    const message = formatStagedCommentsMessage(state.stagedComments, note);
-    const sentComments = new Map(state.stagedComments.map((item) => [item.id, item.comment]));
+    const itemsToSend = state.stagedComments.slice();
+    const sentComments = new Map(itemsToSend.map((item) => [item.id, item.comment]));
     state.stagedSending = true;
     btn.disabled = true;
+    let snapshotMap = null;
+    try {
+      if (typeof global.WSRegionAnnotator?.materializeSnapshots === 'function') {
+        snapshotMap = await global.WSRegionAnnotator.materializeSnapshots(itemsToSend, {
+          conversationId: state.conversationId,
+          workspaceGen: state.workspaceGen,
+        });
+      }
+    } catch {}
+    const message = formatStagedCommentsMessage(itemsToSend, note, snapshotMap);
     const ok = await sendToAgent(message);
     state.stagedSending = false;
     if (!ok) {
@@ -3694,6 +3782,11 @@
   // ---------- Bootstrap ----------
   global.WSStudioBridge = {
     getState: () => state, openFile: openFilePreview, openQuoteModal, stageComment, switchMode,
+    getStagedComments: () => state.stagedComments,
+    updateStagedComment,
+    removeStagedComment,
+    onStagedCommentsChange,
+    formatStagedCommentsMessage,
     reloadActiveFile: () => state.activeFile && openFilePreview({ ...state.activeFile, version: '' }, { skipDirtyCheck: true, preserveState: true }),
     saveActiveFile: opts => state.activeController?.flushSave?.(opts),
     focusTrajectoryStep(stepIndex, returnCtx) {

@@ -33,6 +33,7 @@ import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 
+import { saveAnnotationSnapshot } from './lib/annotation-snapshots.mjs';
 import { readFileTranscriptHistory } from './lib/artifact-history.mjs';
 import { searchWorkspaceContent } from './lib/content-search.mjs';
 import {
@@ -1023,6 +1024,53 @@ export function createStudioServer({
         if (ownsTemp) {
           try { unlinkSync(tmpPath); } catch {}
         }
+      }
+    },
+    'POST'
+  );
+
+  // POST /api/annotation/snapshot
+  app.api(
+    '/api/annotation/snapshot',
+    (data) => {
+      try {
+        assertWorkspaceGen(data);
+        const hostConvId = getHostConvId();
+        const requestedConvId = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
+        if (requestedConvId && !CONV_ID_RE.test(requestedConvId)) {
+          throw makeHttpError(400, 'Invalid conversationId');
+        }
+        if (hostConvId && requestedConvId && requestedConvId !== hostConvId) {
+          throw makeHttpError(403, 'Access denied: cross-conversation annotation snapshot is forbidden');
+        }
+        const activeConvId = hostConvId || requestedConvId;
+        const resolvedConvId = activeConvId ? effectiveConvId(activeConvId) : '';
+        const realSource = security.assertAllowedPath(data?.sourcePath || data?.path || '', {
+          appDataDir,
+          convId: resolvedConvId,
+          mustExist: true,
+          expectFile: true,
+          allowBrain: Boolean(resolvedConvId),
+          allowCrossConvBrain: false,
+          allowExternalPreview: true,
+          allowBrainSystemGenerated: false,
+        });
+        if (data?.encoding !== undefined && data.encoding !== 'base64') {
+          throw makeHttpError(400, 'Invalid encoding (expected base64)');
+        }
+        const saved = saveAnnotationSnapshot({
+          sourcePath: realSource,
+          slideIndex: data?.slideIndex,
+          content: data?.content,
+          appDataDir,
+          cacheDir: converter.getCapabilities().cacheDir,
+          security,
+          hostConvId,
+          requestedConvId,
+        });
+        return jsonResponse(ResponseClass, { success: true, ...saved });
+      } catch (err) {
+        return handleApiError(ResponseClass, err);
       }
     },
     'POST'

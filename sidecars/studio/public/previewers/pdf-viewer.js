@@ -25,12 +25,14 @@
     mode = 'document', // 'document' | 'slide'
     prevState = null,
     onSlideChange = null,
+    onPageRendered = null,
     extraToolbarRight = null,
     registerCleanup = null,
     isStale = null,
   }) {
     const pdfjs = getPdfJs();
     let destroyed = false;
+    let pageRenderSeq = 0;
     let pdfDoc = null;
     let loadingTask = null;
     let observer = null;
@@ -228,6 +230,9 @@
       const cssW = Math.max(1, Math.floor(viewport.width));
       const cssH = Math.max(1, Math.floor(viewport.height));
 
+      const renderToken = String(++pageRenderSeq);
+      pageBox.dataset.pageNumber = String(pageNum);
+      pageBox.dataset.renderToken = renderToken;
       pageBox.innerHTML = '';
       pageBox.style.width = `${cssW}px`;
       pageBox.style.height = `${cssH}px`;
@@ -273,7 +278,7 @@
 
       try {
         const textContent = await page.getTextContent();
-        if (checkDead()) return;
+        if (checkDead() || pageBox.dataset.renderToken !== renderToken) return;
         const tlTask = pdfjs.renderTextLayer({
           textContentSource: textContent,
           container: textLayerDiv,
@@ -286,6 +291,24 @@
       } catch (err) {
         if (err?.name !== 'AbortException') {
           console.warn('PDF textLayer error:', err);
+        }
+      }
+
+      if (checkDead() || pageBox.dataset.renderToken !== renderToken || !pageBox.isConnected) return;
+      if (typeof onPageRendered === 'function') {
+        try {
+          onPageRendered({
+            pageNum,
+            slideIndex: pageNum - 1,
+            pageBox,
+            canvas,
+            textLayerDiv,
+            scale,
+            widthPx: cssW,
+            heightPx: cssH,
+          });
+        } catch (err) {
+          console.warn('PDF onPageRendered hook error:', err);
         }
       }
     }
@@ -624,6 +647,11 @@
 
     return {
       goToPage,
+      getRenderedPageBox(pageNum) {
+        const n = Number(pageNum);
+        if (!Number.isInteger(n) || n < 1 || n > numPages) return null;
+        return stageEl.querySelector(`.page[data-page-number="${n}"]`);
+      },
       jumpToAnchor({ page }) { if (Number.isInteger(page)) goToPage(page); },
       getAnchorInfo: () => ({ kind: 'pdf', page: currentPage }),
       getState: () => ({

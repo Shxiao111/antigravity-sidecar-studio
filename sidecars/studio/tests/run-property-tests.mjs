@@ -1,6 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { getCliSeed } from './pbt-engine.mjs';
 import { runMarkdownAndFrontendProperties } from './prop-markdown-and-frontend.mjs';
+import { runRegionAnnotationProperties } from './prop-region-annotations.mjs';
 import { runSecurityAndPathProperties } from './prop-security-and-paths.mjs';
 import { runTranscriptAndWorkspaceProperties } from './prop-transcript-and-workspace.mjs';
 import { runUpdaterAndPrefsProperties } from './prop-updater-and-prefs.mjs';
@@ -12,6 +13,7 @@ export async function runAllPropertySuites(baseSeed = getCliSeed()) {
     await runUpdaterAndPrefsProperties(baseSeed + 101),
     await runMarkdownAndFrontendProperties(baseSeed + 202),
     await runTranscriptAndWorkspaceProperties(baseSeed + 303),
+    await runRegionAnnotationProperties(baseSeed + 404),
   ];
   const wallMs = performance.now() - t0;
   const totalProps = summaries.reduce((s, x) => s + x.properties, 0);

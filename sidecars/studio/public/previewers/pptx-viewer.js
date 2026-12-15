@@ -310,6 +310,7 @@
     }
 
     const slides = [];
+    const layoutXfrmCache = new Map();
     let hasMissingParts = false;
     for (let idx = 0; idx < slideTargets.length; idx++) {
       if (isDestroyed?.()) break;
@@ -325,6 +326,22 @@
       const sName = sPath.split('/').pop();
       const relsPath = `${sDir}/_rels/${sName}.rels`;
       const sRels = parseRels(await readText(relsPath), sDir);
+
+      let layoutPhXfrms = null;
+      const bridge = global.WSPptxRegionBridge;
+      for (const rel of sRels.values()) {
+        if (rel.type.endsWith('/slideLayout') && bridge) {
+          if (!layoutXfrmCache.has(rel.target)) {
+            const layoutXml = await readText(rel.target);
+            layoutXfrmCache.set(
+              rel.target,
+              layoutXml ? bridge.extractPlaceholderXfrmMap(parseXml(layoutXml), { readXfrm, firstChild, findDescendant }) : new Map()
+            );
+          }
+          layoutPhXfrms = layoutXfrmCache.get(rel.target);
+          break;
+        }
+      }
 
       let bgColor = '#ffffff';
       const bgPr = findDescendant(sDoc, 'bgPr');
@@ -379,96 +396,70 @@
       const elements = [];
       const cSld = findDescendant(sDoc, 'cSld');
       const spTree = cSld ? firstChild(cSld, 'spTree') : null;
+      const geom = global.WSRegionGeometry;
+      const identityTransform = geom?.IDENTITY_TRANSFORM || { tx: 0, ty: 0, sx: 1, sy: 1 };
+      const resolveRect = (node, meta, tf) =>
+        bridge ? bridge.resolveElementRect(node, meta, tf, layoutPhXfrms, readXfrm) : readXfrm(node);
+      const readMeta = (node) => geom?.readNvPrMeta?.(node) || { shapeId: '', name: '', placeholderType: '' };
 
-      const walkTree = async (container, offsetX = 0, offsetY = 0) => {
+      const walkTree = async (container, transform = identityTransform) => {
         if (!container || isDestroyed?.()) return;
         for (const child of container.children) {
           if (isDestroyed?.()) break;
           if (child.localName === 'sp') {
-            const xfrm = readXfrm(child);
-            if (!xfrm) continue;
+            const meta = readMeta(child);
+            const rect = resolveRect(child, meta, transform);
+            if (!rect) continue;
             const spPr = firstChild(child, 'spPr');
             const fill = resolveColor(spPr, themeColors);
-            const ln = firstChild(spPr, 'ln');
-            const border = resolveColor(ln, themeColors);
+            const border = resolveColor(firstChild(spPr, 'ln'), themeColors);
             const txBody = firstChild(child, 'txBody');
-            const paragraphs = extractParagraphs(txBody, themeColors);
             elements.push({
-              kind: 'shape',
-              x: offsetX + xfrm.x,
-              y: offsetY + xfrm.y,
-              cx: xfrm.cx,
-              cy: xfrm.cy,
-              fill,
-              border,
-              txBodyNode: txBody,
-              paragraphs,
+              kind: 'shape', ...meta, ...rect, fill, border, txBodyNode: txBody,
+              paragraphs: extractParagraphs(txBody, themeColors),
             });
           } else if (child.localName === 'pic') {
-            const xfrm = readXfrm(child);
-            if (!xfrm) continue;
+            const meta = readMeta(child);
+            const rect = resolveRect(child, meta, transform);
+            if (!rect) continue;
             const blip = findDescendant(child, 'blip');
-            const embedId =
-              blip?.getAttribute('r:embed') ||
-              blip?.getAttributeNS(
-                'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
-                'embed'
-              );
+            const embedId = blip?.getAttribute('r:embed') || blip?.getAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'embed');
             const rel = embedId ? sRels.get(embedId) : null;
-            if (rel?.target) {
-              const imgUrl = await readImageUrl(rel.target);
-              if (imgUrl) {
-                elements.push({
-                  kind: 'image',
-                  x: offsetX + xfrm.x,
-                  y: offsetY + xfrm.y,
-                  cx: xfrm.cx,
-                  cy: xfrm.cy,
-                  src: imgUrl,
-                });
-              }
-            }
+            elements.push({ kind: 'image', ...meta, ...rect, src: rel?.target ? await readImageUrl(rel.target) : '' });
           } else if (child.localName === 'graphicFrame') {
-            const xfrm = readXfrm(child);
+            const meta = readMeta(child);
+            const rect = resolveRect(child, meta, transform);
+            if (!rect) continue;
             const tbl = findDescendant(child, 'tbl');
-            if (xfrm && tbl) {
-              const rows = [];
-              for (const tr of childElements(tbl, 'tr')) {
-                const cells = [];
-                for (const tc of childElements(tr, 'tc')) {
+            if (tbl) {
+              const rows = childElements(tbl, 'tr').map((tr) =>
+                childElements(tr, 'tc').map((tc) => {
                   const txBody = firstChild(tc, 'txBody');
-                  const tcPr = firstChild(tc, 'tcPr');
-                  const fill = resolveColor(tcPr, themeColors);
                   const paras = extractParagraphs(txBody, themeColors);
-                  const text = paras.map((p) => p.runs.map((r) => r.text).join('')).join('\n');
-                  cells.push({ text, fill, txBodyNode: txBody, paragraphs: paras });
-                }
-                rows.push(cells);
-              }
-              elements.push({
-                kind: 'table',
-                x: offsetX + xfrm.x,
-                y: offsetY + xfrm.y,
-                cx: xfrm.cx,
-                cy: xfrm.cy,
-                rows,
-              });
+                  return {
+                    text: paras.map((p) => p.runs.map((r) => r.text).join('')).join('\n'),
+                    fill: resolveColor(firstChild(tc, 'tcPr'), themeColors),
+                    txBodyNode: txBody,
+                    paragraphs: paras,
+                  };
+                })
+              );
+              elements.push({ kind: 'table', ...meta, ...rect, rows });
+            } else {
+              elements.push({ kind: geom?.readGraphicFrameKind?.(child) || 'graphic', ...meta, ...rect, paragraphs: [] });
             }
+          } else if (child.localName === 'cxnSp') {
+            const meta = readMeta(child);
+            const rect = resolveRect(child, meta, transform);
+            if (rect) elements.push({ kind: 'connector', ...meta, ...rect, paragraphs: [] });
           } else if (child.localName === 'grpSp') {
-            const grpPr = firstChild(child, 'grpSpPr');
-            const xfrm = grpPr ? firstChild(grpPr, 'xfrm') : null;
-            const off = xfrm ? firstChild(xfrm, 'off') : null;
-            const chOff = xfrm ? firstChild(xfrm, 'chOff') : null;
-            const dx =
-              Number(off?.getAttribute('x') || 0) - Number(chOff?.getAttribute('x') || 0);
-            const dy =
-              Number(off?.getAttribute('y') || 0) - Number(chOff?.getAttribute('y') || 0);
-            await walkTree(child, offsetX + dx, offsetY + dy);
+            const nextTf = geom ? geom.composeGroupTransform(transform, geom.readGroupXfrm(child)) : transform;
+            await walkTree(child, nextTf);
           }
         }
       };
 
-      await walkTree(spTree, 0, 0);
+      await walkTree(spTree, identityTransform);
       slides.push({
         index: slides.length,
         sPath,
@@ -506,6 +497,7 @@
     let activeMode = prevState?.userLockedMode || 'auto'; // 'auto' | 'pdf' | 'ooxml'
     let showNotes = Boolean(prevState?.showNotes);
     let editMode = Boolean(prevState?.editMode);
+    let annotateMode = Boolean(prevState?.annotateMode) && !editMode;
     let autoSave = prevState?.autoSave !== false;
     let dirty = false;
     let saving = false;
@@ -521,10 +513,13 @@
     let ooxmlKeyHandler = null;
     let globalKeyHandler = null;
     let parsed = null;
+    let regionSession = null;
+    let regionCtrl = null;
 
     const modifiedSlides = new Set();
     const modifiedNotesSlides = new Set();
     let currentEditBtn = null;
+    let currentAnnotateBtn = null;
     let currentAutoSaveBtn = null;
     let currentSaveBtn = null;
     let refreshCurrentThumbFn = null;
@@ -558,6 +553,9 @@
       if (autoSaveTimer) clearTimeout(autoSaveTimer);
       if (justSavedTimer) clearTimeout(justSavedTimer);
       if (globalKeyHandler) global.removeEventListener('keydown', globalKeyHandler);
+      regionSession?.destroy();
+      regionSession = null;
+      regionCtrl = null;
       clearOoxmlListeners();
       pdfCtrl?.destroy();
     };
@@ -593,7 +591,32 @@
     const totalSlides = parsed.slides.length;
     if (slideIndex >= totalSlides) slideIndex = Math.max(0, totalSlides - 1);
 
+    function syncAnnotateButtonUi() {
+      if (currentAnnotateBtn) {
+        currentAnnotateBtn.classList.toggle('is-active', annotateMode);
+        currentAnnotateBtn.setAttribute('aria-pressed', annotateMode ? 'true' : 'false');
+      }
+    }
+
+    regionSession = global.WSPptxRegionBridge?.createPptxRegionSession({
+      file,
+      stageEl,
+      parsed,
+      conversationId,
+      getWorkspaceGen: () => ctx.getWorkspaceGen?.(),
+      getActiveMode: () => activeMode,
+      onSendToAgent: ctx.onSendToAgent,
+      initialActive: annotateMode,
+      onModeChange: (isActive) => {
+        annotateMode = Boolean(isActive);
+        syncAnnotateButtonUi();
+        updateEditControls();
+      },
+    }) || null;
+    regionCtrl = regionSession?.ctrl || null;
+
     function updateEditControls() {
+      syncAnnotateButtonUi();
       if (currentEditBtn) {
         currentEditBtn.classList.toggle('is-active', editMode && activeMode === 'ooxml');
       }
@@ -715,6 +738,7 @@
           }
 
           if (slidesToWrite.length > 0) {
+            global.WSRegionAnnotator?.clearBaseCanvasForFile?.(file.path);
             const syncPromise = refreshPdfCacheInBackground();
             if (waitForPdf) await syncPromise;
           }
@@ -890,10 +914,14 @@
         node.style.cssText = `position:absolute;left:${leftPct}%;top:${topPct}%;width:${wPct}%;height:${hPct}%;overflow:hidden;box-sizing:border-box;`;
 
         if (el.kind === 'image') {
-          const img = document.createElement('img');
-          img.src = el.src;
-          img.style.cssText = 'width:100%;height:100%;object-fit:fill;display:block;';
-          node.appendChild(img);
+          if (el.src) {
+            const img = document.createElement('img');
+            img.src = el.src;
+            img.style.cssText = 'width:100%;height:100%;object-fit:fill;display:block;';
+            node.appendChild(img);
+          }
+        } else if (el.kind === 'chart' || el.kind === 'smartart' || el.kind === 'graphic' || el.kind === 'connector') {
+          continue;
         } else if (el.kind === 'table') {
           const tbl = document.createElement('table');
           tbl.style.cssText =
@@ -935,6 +963,7 @@
           if (interactive && !editMode && canEdit) {
             tbl.title = t('pptx.editTable');
             tbl.addEventListener('dblclick', (e) => {
+              if (annotateMode) return;
               e.stopPropagation();
               editMode = true;
               mountOoxmlMode();
@@ -946,9 +975,11 @@
           if (el.fill) node.style.background = el.fill;
           if (el.border) node.style.border = `1px solid ${el.border}`;
           node.style.padding = `${Math.max(2, Math.round(4 * scaleFactor))}px`;
-          if (interactive && !editMode && canEdit && el.paragraphs.length > 0) {
+          const paras = Array.isArray(el.paragraphs) ? el.paragraphs : [];
+          if (interactive && !editMode && canEdit && paras.length > 0) {
             node.title = t('pptx.editText');
             node.addEventListener('dblclick', (e) => {
+              if (annotateMode) return;
               e.stopPropagation();
               editMode = true;
               mountOoxmlMode();
@@ -956,7 +987,7 @@
             });
           }
 
-          renderParagraphsInto(node, el.paragraphs, {
+          renderParagraphsInto(node, paras, {
             xmlDoc: slide.sDoc,
             interactive,
             allowEdit: editMode && canEdit,
@@ -1007,8 +1038,32 @@
       }
 
       currentEditBtn = null;
+      currentAnnotateBtn = null;
       currentAutoSaveBtn = null;
       currentSaveBtn = null;
+
+      if (regionCtrl && global.WSPptxRegionBridge) {
+        currentAnnotateBtn = global.WSPptxRegionBridge.createAnnotateButton({
+          active: annotateMode,
+          onToggle: async () => {
+            const next = !annotateMode;
+            if (next && editMode) {
+              if (dirty) await savePptxChanges({ silent: true });
+              editMode = false;
+              annotateMode = true;
+              regionCtrl.setActive(true);
+              mountOoxmlMode();
+              showToast?.(t('pptx.annotateEnabled'), 2000);
+              return;
+            }
+            annotateMode = next;
+            regionCtrl.setActive(annotateMode);
+            syncAnnotateButtonUi();
+            if (annotateMode) showToast?.(t('pptx.annotateEnabled'), 2000);
+          },
+        });
+        right.appendChild(currentAnnotateBtn);
+      }
 
       if (canEdit) {
         currentEditBtn = document.createElement('button');
@@ -1019,6 +1074,10 @@
         currentEditBtn.title = t('pptx.editTitle');
         currentEditBtn.addEventListener('click', async () => {
           if (activeMode !== 'ooxml') {
+            if (annotateMode) {
+              annotateMode = false;
+              regionCtrl?.setActive(false);
+            }
             activeMode = 'ooxml';
             editMode = true;
             mountOoxmlMode();
@@ -1029,6 +1088,10 @@
             await savePptxChanges({ silent: true });
           }
           editMode = !editMode;
+          if (editMode && annotateMode) {
+            annotateMode = false;
+            regionCtrl?.setActive(false);
+          }
           mountOoxmlMode();
         });
 
@@ -1191,9 +1254,9 @@
           w = h / aspect;
         }
         slideStage.innerHTML = '';
-        slideStage.appendChild(
-          renderSlideDom(parsed.slides[slideIndex], w, h, { interactive: true })
-        );
+        const slideDom = renderSlideDom(parsed.slides[slideIndex], w, h, { interactive: true });
+        slideStage.appendChild(slideDom);
+        regionCtrl?.mountSurface(slideDom, { slideIndex });
         pageInfo.textContent = `${slideIndex + 1} / ${totalSlides}`;
         prevBtn.disabled = slideIndex <= 0;
         nextBtn.disabled = slideIndex >= totalSlides - 1;
@@ -1317,6 +1380,13 @@
           slideIndex = idx;
           if (showNotes) updateNotesDrawer();
         },
+        onPageRendered: ({ slideIndex: renderedIdx, pageBox, canvas }) => {
+          if (isPdfStale()) return;
+          regionCtrl?.mountSurface(pageBox, { slideIndex: renderedIdx, canvasEl: canvas });
+          if (canvas && (regionSession?.getStagedRegionItemsForSlide(renderedIdx)?.length || 0) > 0) {
+            global.WSRegionAnnotator?.captureBaseCanvas?.(file.path, renderedIdx, canvas);
+          }
+        },
         extraToolbarRight: makeEngineToggleGroup(),
         registerCleanup,
         isStale: isPdfStale,
@@ -1372,10 +1442,20 @@
       isDirty: () => dirty,
       isAutoSave: () => autoSave,
       flushSave: (opts) => savePptxChanges(opts),
-      jumpToAnchor({ slideIndex: index }) {
+      jumpToAnchor({ slideIndex: index, annotationId } = {}) {
         if (!Number.isInteger(index) || index < 0 || index >= totalSlides) return;
-        if (pdfCtrl?.goToPage) pdfCtrl.goToPage(index + 1);
-        else stageEl.querySelector(`.ws-slide-thumb[data-idx="${index}"]`)?.click();
+        if (pdfCtrl?.goToPage) {
+          if (slideIndex !== index) pdfCtrl.goToPage(index + 1);
+          else {
+            const box = pdfCtrl.getRenderedPageBox?.(index + 1);
+            box?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+          }
+        } else {
+          stageEl.querySelector(`.ws-slide-thumb[data-idx="${index}"]`)?.click();
+        }
+        if (annotationId) {
+          regionCtrl?.highlightAnnotation(annotationId, index);
+        }
       },
       getAnchorInfo: () => ({ kind: 'pptx', slideIndex }),
       getState: () => ({
@@ -1383,6 +1463,7 @@
         userLockedMode: activeMode === 'ooxml' ? 'ooxml' : 'auto',
         showNotes,
         editMode,
+        annotateMode,
         autoSave,
       }),
       destroy,
@@ -1390,5 +1471,6 @@
   }
 
   global.WSModules = global.WSModules || {};
+  global.WSModules.parsePptxBuffer = parsePptxBuffer;
   global.WSModules.renderPptxPreview = renderPptxPreview;
 })(window);

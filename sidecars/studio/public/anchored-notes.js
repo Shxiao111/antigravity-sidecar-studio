@@ -79,15 +79,31 @@
     return anchor.heading || text('jump', 'Jump to source / 跳转到原文');
   }
 
+  function sameFilePath(a, b) {
+    if (!a || !b) return false;
+    const norm = (p) => {
+      const s = String(p);
+      const isWin = /^[a-zA-Z]:[\\/]|^\\\\/.test(s) || s.includes('\\');
+      const n = s.replace(/\\/g, '/');
+      return isWin ? n.toLowerCase() : n;
+    };
+    return norm(a) === norm(b);
+  }
+
   async function jump(item, anchor, key) {
     if (scopeKey() !== key || !item.file?.path) return;
     const api = bridge();
     byId('stagedCommentsCloseBtn')?.click();
     api.switchMode('workbench');
+    const jumpPayload = { ...anchor, annotationId: item.id };
+    if (sameFilePath(state().activeFile?.path, item.file.path) && !state().activeFile.awaitingExternalAuth) {
+      api.getActiveController()?.jumpToAnchor?.(jumpPayload);
+      return;
+    }
     const seq = state().previewOpenSeq;
     await api.openFile(item.file);
-    if (scopeKey() === key && state().previewOpenSeq !== seq && state().activeFile?.path === item.file.path && !state().activeFile.awaitingExternalAuth) {
-      api.getActiveController()?.jumpToAnchor?.(anchor);
+    if (scopeKey() === key && state().previewOpenSeq !== seq && sameFilePath(state().activeFile?.path, item.file.path) && !state().activeFile.awaitingExternalAuth) {
+      api.getActiveController()?.jumpToAnchor?.(jumpPayload);
     }
   }
 
@@ -134,7 +150,12 @@
     }
     list.querySelectorAll('.ws-staged-card').forEach((card, index) => {
       const item = current.stagedComments[index];
-      if (item?.file?.path) decorate(card, item, entries[itemKey(item)], key);
+      if (!item?.file?.path) return;
+      const stored = entries[itemKey(item)];
+      const effective = item.anchor
+        ? { ...(stored || {}), anchor: item.anchor }
+        : stored;
+      decorate(card, item, effective, key);
     });
   }
 

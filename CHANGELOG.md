@@ -4,6 +4,15 @@
 
 本文件记录 Sidecar Studio（`antigravity-sidecar-studio`）所有正式版本的主要变更。各版本离线整合包与 SHA-256 校验信息请前往对应的 [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases) 页面获取。
 
+## [v1.6.5](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.5) (2026-12-15)
+
+- **PPT 预览新增区域框选批注、OOXML 空间反查与惰性 Set-of-Mark (SoM) 标注图（Issue #11）**：
+  - **视口无关归一化坐标与通用叠加层**：抽离纯函数几何/OOXML 反查模块 `region-geometry.js`（及 Node 导入入口 `lib/region-geometry.mjs`）与通用叠加层 `region-annotator.js`，所有框选与落点统一以 `{ x, y, w, h } ∈ [0, 1]` 存储；为 `pdf-viewer.js` 的 `renderPageIntoBox` 暴露 `onPageRendered` 渲染完成钩子（兼顾单页放映、连续滚动虚拟化重绘与缩放），本次仅向 PPT 预览启用并保留原生 PDF 扩展口。
+  - **Visual-to-OOXML Spatial Grounding 结构反查**：完善 `pptx-viewer.js` 的 `parsePptxBuffer`，提取 `p:cNvPr`（`id`/`name`）、占位符类型（含 `slideLayout` 继承几何回退）、非表格 `graphicFrame`（图表/SmartArt 边界）以及嵌套 `grpSp` 的 `off`/`ext`/`chOff`/`chExt` 缩放平移仿射变换；对框选/落点执行 AABB 相交检测，按重叠面积降序返回前 5 个命中元素（含 `shape_id`、名称、类型与 ≤ 40 字摘录，无命中时注明「空白/背景区域」），同时输出百分比与英寸（`1 inch = 914400 EMU`）范围。
+  - **双引擎互斥交互与全局待发队列双向同步**：PPT 工具栏新增「框选批注」模态开关（与 OOXML 编辑及 PDF `.textLayer` 划词严格互斥），基于 `setPointerCapture` 支持拖拽框选、点击落点、已有框点击编辑与拖拽平移、`Esc` 取消及轻量浮层（加入待发 / 仅此条发送 / 删除 / 取消）；全量接入全局 `stagedComments` 与 `WSAnchoredNotes`，删除队列卡片同步删框并重排编号，点击卡片直达对应 `Slide N` 并脉冲高亮框选区域。
+  - **惰性 SoM 合图与隔离落盘**：PDF 模式下将纯净底图缓存于内存 LRU（上限 16 页），仅在发送时按 `(file, slideIndex)` 将同页所有未删除框合并绘制为单张高清 `#1/#2` SoM PNG，无底图缓存或刷新后自动降级为纯文本结构化定位；新增 `POST /api/annotation/snapshot`（`lib/annotation-snapshots.mjs`，复用 token、`workspaceGen`、`CONV_ID_RE`、`assertAllowedPath`、PNG 魔数/`IHDR` 校验与原子写入），有活跃会话写入 `brain/<convId>/scratch/sidecar-annotations/`，独立模式回退 `cacheDir/annotations/`，均保留最近 40 张自动 LRU 清理，不污染 `.pptx` 目录。
+  - **双语 i18n 与测试覆盖**：补齐中英双语 i18n 与样式，新增 `tests/test-region-annotations.mjs`（鉴权、跨会话隔离、路径穿越、PNG 校验、40 张 LRU 清理、OOXML 反查与双引擎交互）及 `tests/prop-region-annotations.mjs`（9 项属性 3,000 组用例覆盖归一化↔像素↔EMU↔英寸投影、`grpSp` 变换与 Hit-Testing 不变量）。
+
 ## [v1.6.4](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.4) (2026-12-13)
 
 - **修复标签栏自动灌入对话产生物、关闭后复活与重载顶替问题（Issue #10）**：

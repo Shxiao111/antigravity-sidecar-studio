@@ -1,0 +1,232 @@
+/* ---------- PPTX Region Annotation Overlay & Floating Popover ---------- */
+.ws-region-annotating .textLayer {
+  pointer-events: none !important;
+  user-select: none !important;
+}
+
+.ws-region-annotating .ws-slide-canvas-box {
+  user-select: none !important;
+}
+
+.ws-region-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  user-select: none;
+}
+
+.ws-region-overlay.is-active {
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.ws-region-draft {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px dashed var(--ws-primary, #e11d48);
+  background: color-mix(in srgb, var(--ws-primary, #e11d48) 14%, transparent);
+  border-radius: 3px;
+  pointer-events: none;
+}
+
+.ws-region-draft.ws-region-point {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+}
+
+.ws-region-box {
+  --ws-region-color: #e11d48;
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid var(--ws-region-color);
+  background: color-mix(in srgb, var(--ws-region-color) 13%, transparent);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85), 0 2px 8px rgba(0, 0, 0, 0.22);
+  border-radius: 3px;
+  pointer-events: none;
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.ws-region-overlay.is-active .ws-region-box {
+  pointer-events: auto;
+  cursor: move;
+}
+
+.ws-region-box.is-dragging {
+  opacity: 0.86;
+  cursor: grabbing;
+}
+
+.ws-region-box.ws-region-point {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+}
+
+.ws-region-box.ws-region-point::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ws-region-color);
+  transform: translate(-50%, -50%);
+}
+
+.ws-region-badge {
+  position: absolute;
+  top: -1px;
+  left: -1px;
+  transform: translateY(-100%);
+  padding: 1px 6px;
+  border-radius: 4px 4px 4px 0;
+  background: var(--ws-region-color);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+
+.ws-region-box.ws-region-point .ws-region-badge {
+  top: 50%;
+  left: calc(100% + 4px);
+  transform: translateY(-50%);
+  border-radius: 999px;
+}
+
+@keyframes ws-region-highlight-pulse {
+  0% {
+    box-shadow: 0 0 0 2px #ffffff, 0 0 0 6px var(--ws-region-color);
+  }
+  50% {
+    box-shadow: 0 0 0 3px #ffffff, 0 0 0 12px color-mix(in srgb, var(--ws-region-color) 45%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85), 0 2px 8px rgba(0, 0, 0, 0.22);
+  }
+}
+
+.ws-region-box.is-highlighted {
+  z-index: 5;
+  background: color-mix(in srgb, var(--ws-region-color) 24%, transparent);
+  animation: ws-region-highlight-pulse 720ms ease-in-out 3;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ws-region-box.is-highlighted {
+    animation: none;
+    box-shadow: 0 0 0 2px #ffffff, 0 0 0 6px var(--ws-region-color);
+  }
+}
+
+.ws-region-popover {
+  position: fixed;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-surface);
+  color: var(--ws-fg);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+  font-size: 12px;
+}
+
+.ws-region-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ws-region-popover-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ws-primary);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.ws-region-popover-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ws-muted);
+  font-size: 11px;
+}
+
+.ws-region-popover-close {
+  padding: 0 5px;
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.ws-region-popover-hit {
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--ws-fg) 6%, var(--ws-bg));
+  color: var(--ws-muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-region-popover-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 58px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--ws-border);
+  background: var(--ws-bg);
+  color: var(--ws-fg);
+  font: inherit;
+  line-height: 1.45;
+}
+
+.ws-region-popover-input:focus {
+  outline: none;
+  border-color: var(--ws-primary);
+}
+
+.ws-region-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ws-region-popover-actions-left,
+.ws-region-popover-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ws-region-popover-actions button {
+  font-size: 11.5px;
+  padding: 4px 8px;
+}
+
+.ws-region-btn-delete {
+  color: #ef4444;
+}
