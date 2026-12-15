@@ -1468,7 +1468,7 @@ export function createStudioServer({
     close: async () => {
       watcher.closeAll();
       fileVersionCache.clear();
-      clearConversationIdCache();
+      clearConversationIdCache(appDataDir);
       await app.close();
     },
   };

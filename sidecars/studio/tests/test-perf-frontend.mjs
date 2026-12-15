@@ -178,19 +178,19 @@ test('pdf-viewer serializes page renders, avoids spurious ResizeObserver rebuild
     assert.equal(ioInstances.length, 1);
     assert.equal(timers.count(), 0, 'Initial ResizeObserver callback must not schedule rebuild');
 
-    // Trigger all 3 pages at once: only page 1 starts until resolved
+    // Trigger all 3 pages at once: page 1 starts first; latest visible page (3) runs before 2
     ioInstances[0].triggerAll();
     await flushMicrotasks();
-    assert.deepEqual(startedPages, [1], 'Page 2 must wait until Page 1 completes');
+    assert.deepEqual(startedPages, [1], 'Other pages must wait until Page 1 completes');
     assert.equal(maxInFlight, 1);
 
     pendingRenders.shift().finish();
     await flushMicrotasks();
-    assert.deepEqual(startedPages, [1, 2]);
+    assert.deepEqual(startedPages, [1, 3]);
 
     pendingRenders.shift().finish();
     await flushMicrotasks();
-    assert.deepEqual(startedPages, [1, 2, 3]);
+    assert.deepEqual(startedPages, [1, 3, 2]);
 
     pendingRenders.shift().finish();
     await flushMicrotasks();
@@ -219,6 +219,36 @@ test('pdf-viewer serializes page renders, avoids spurious ResizeObserver rebuild
     timers.flushAll();
     await flushMicrotasks();
     assert.equal(ioInstances.length, 4);
+
+    // Fast scroll: page 1 starts -> page 2 enters then leaves -> page 3 enters -> page 1 finishes -> page 3 runs first; page 2 renders when re-entering
+    startedPages.length = 0;
+    const ioFast = ioInstances[3];
+    const [p1Box, p2Box, p3Box] = ioFast.observed;
+    ioFast.cb([{ isIntersecting: true, target: p1Box }]);
+    await flushMicrotasks();
+    assert.deepEqual(startedPages, [1]);
+
+    ioFast.cb([{ isIntersecting: true, target: p2Box }]);
+    ioFast.cb([{ isIntersecting: false, target: p2Box }]);
+    ioFast.cb([{ isIntersecting: true, target: p3Box }]);
+    assert.equal(p2Box.dataset.queued, undefined, 'Offscreen queued page must be unqueued');
+    assert.equal(p2Box.dataset.rendered, '0', 'Offscreen unqueued page must reset rendered flag');
+
+    pendingRenders.shift().finish();
+    await flushMicrotasks();
+    assert.deepEqual(startedPages, [1, 3], 'Visible page 3 must preempt skipped offscreen page 2');
+
+    pendingRenders.shift().finish();
+    await flushMicrotasks();
+    assert.deepEqual(startedPages, [1, 3]);
+
+    // Re-entering page 2 later must render it cleanly
+    ioFast.cb([{ isIntersecting: true, target: p2Box }]);
+    await flushMicrotasks();
+    assert.deepEqual(startedPages, [1, 3, 2]);
+    pendingRenders.shift().finish();
+    await flushMicrotasks();
+    assert.equal(maxInFlight, 1);
   } finally {
     ctrl?.destroy();
     dom.window.close();

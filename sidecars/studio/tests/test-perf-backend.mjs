@@ -53,6 +53,40 @@ test('resolveConversationId caches fallback discovery, normalizes keys, and resp
     const disabled = resolveConversationId(tmp, '');
     assert.equal(disabled.conversationId, '');
     assert.equal(disabled.source, 'none');
+
+    // Scoped clearConversationIdCache(dirA) clears only dirA without evicting dirB
+    delete process.env.ANTIGRAVITY_DISABLE_CONV_DISCOVERY;
+    const tmpB = mkdtempSync(join(tmpdir(), 'ws-conv-cache-b-'));
+    try {
+      const convC = 'cccccccc-1111-2222-3333-444444444444';
+      const convD = 'dddddddd-1111-2222-3333-444444444444';
+      const logsC = join(tmpB, 'brain', convC, '.system_generated', 'logs');
+      mkdirSync(logsC, { recursive: true });
+      writeFileSync(join(logsC, 'transcript.jsonl'), '{}\n', 'utf8');
+      assert.equal(resolveConversationId(tmpB, '').conversationId, convC);
+
+      const logsD = join(tmpB, 'brain', convD, '.system_generated', 'logs');
+      mkdirSync(logsD, { recursive: true });
+      const tD = join(logsD, 'transcript.jsonl');
+      writeFileSync(tD, '{}\n', 'utf8');
+      const futureD = new Date(Date.now() + 5000);
+      utimesSync(tD, futureD, futureD);
+
+      clearConversationIdCache(tmp);
+      assert.equal(
+        resolveConversationId(tmpB, '').conversationId,
+        convC,
+        'Clearing dirA cache must not evict dirB cache'
+      );
+      clearConversationIdCache(tmpB);
+      assert.equal(
+        resolveConversationId(tmpB, '').conversationId,
+        convD,
+        'Clearing dirB cache must refresh dirB discovery'
+      );
+    } finally {
+      rmSync(tmpB, { recursive: true, force: true });
+    }
   } finally {
     if (prevDisable === undefined) delete process.env.ANTIGRAVITY_DISABLE_CONV_DISCOVERY;
     else process.env.ANTIGRAVITY_DISABLE_CONV_DISCOVERY = prevDisable;

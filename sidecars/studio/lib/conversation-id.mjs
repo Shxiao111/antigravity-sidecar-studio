@@ -8,7 +8,11 @@ const FALLBACK_CONV_CACHE_TTL_MS = 2000;
 const MAX_FALLBACK_CONV_CACHE_ENTRIES = 16;
 const fallbackConvCache = new Map();
 
-export function clearConversationIdCache() {
+export function clearConversationIdCache(appDataDir = '') {
+  if (appDataDir) {
+    fallbackConvCache.delete(normalizeCase(resolve(String(appDataDir))));
+    return;
+  }
   fallbackConvCache.clear();
 }
 

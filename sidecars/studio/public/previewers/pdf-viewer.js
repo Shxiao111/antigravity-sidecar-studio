@@ -44,6 +44,7 @@
     const activeRenderTasks = new Set();
     const activeTextLayers = new Set();
     const renderQueue = [];
+    const visiblePages = new Set();
     let drainingQueue = false;
     let viewEpoch = 0;
 
@@ -52,6 +53,7 @@
     const cancelActiveTasks = () => {
       viewEpoch += 1;
       renderQueue.length = 0;
+      visiblePages.clear();
       for (const t of activeRenderTasks) {
         try {
           t.cancel();
@@ -71,8 +73,8 @@
       drainingQueue = true;
       try {
         while (renderQueue.length > 0) {
-          const item = renderQueue.shift();
-          if (!item) continue;
+          const pick = renderQueue.findLastIndex((c) => visiblePages.has(c.pageNum) && c.box.dataset.queued === '1');
+          const item = pick >= 0 ? renderQueue.splice(pick, 1)[0] : renderQueue.shift();
           delete item.box.dataset.queued;
           if (
             checkDead() ||
@@ -461,9 +463,14 @@
       observer = new IntersectionObserver(
         (entries) => {
           for (const entry of entries) {
-            if (!entry.isIntersecting) continue;
             const box = entry.target;
             const p = Number(box.dataset.pageNumber);
+            if (!entry.isIntersecting) {
+              visiblePages.delete(p);
+              if (box.dataset.queued === '1') { delete box.dataset.queued; box.dataset.rendered = '0'; }
+              continue;
+            }
+            visiblePages.add(p);
             if (box.dataset.rendered === '0') {
               box.dataset.rendered = '1';
               enqueuePageRender(p, box, scale);
