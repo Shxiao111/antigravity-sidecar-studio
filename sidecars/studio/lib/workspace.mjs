@@ -66,6 +66,14 @@ export function isIgnoredName(name) {
   return false;
 }
 
+export function isIgnoredWatchPath(relPath) {
+  if (!relPath) return false;
+  for (const seg of String(relPath).split(/[/\\]+/)) {
+    if (seg && isIgnoredName(seg)) return true;
+  }
+  return false;
+}
+
 const NAME_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 
 function sortEntries(a, b) {
@@ -315,7 +323,8 @@ export class WorkspaceWatcher {
     if (this.#watchers.get(key) !== entry || entry.degraded) return;
     this.#closeWatcherOnly(entry);
     try {
-      const w = watch(entry.rootPath, { recursive: true }, () => {
+      const w = watch(entry.rootPath, { recursive: true }, (_eventType, filename) => {
+        if (filename && isIgnoredWatchPath(filename)) return;
         if (entry.timer) clearTimeout(entry.timer);
         entry.timer = setTimeout(() => {
           entry.timer = null;

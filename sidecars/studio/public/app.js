@@ -3792,7 +3792,7 @@
     focusTrajectoryStep(stepIndex, returnCtx) {
       switchMode('trajectory');
       state.trajectoryReturnCtx = returnCtx;
-      $('trajectoryPane').querySelector(`[data-step-index="${Number(stepIndex)}"]`)?.scrollIntoView({ block: 'center' });
+      trajectoryCtrl.scrollToStep(stepIndex);
     },
     setAppearance, toggleTree, toggleChrome: () => $('toggleChromeBtn').click(), openUpdateModal, showToast,
     getActiveController: () => state.activeController, getWorkspaceGen: () => state.workspaceGen,
