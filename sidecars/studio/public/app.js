@@ -1423,6 +1423,7 @@
       toolbarEl: subtoolbar,
       capabilities: state.capabilities,
       conversationId: state.conversationId,
+      getWorkspaceRoots: () => state.roots.map((r) => r.path),
       getWorkspaceGen: () => state.workspaceGen,
       prevState,
       showToast,
@@ -2992,6 +2993,7 @@
           file.awaitingExternalAuth = false;
         }
         renderProducedStrip();
+        state.activeController?.onWorkspaceChange?.();
       }
 
       const sel = $('rootSelector');

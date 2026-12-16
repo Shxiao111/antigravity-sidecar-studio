@@ -476,6 +476,15 @@ export class SecurityManager {
       });
     };
 
+    if (
+      IS_WIN &&
+      /^\\\\/.test(local) &&
+      !roots.some((root) => isUnderRoot(local, root)) &&
+      !(allowExternalPreview && this.isPreviewFileAllowed(local))
+    ) {
+      throw buildOutsideError();
+    }
+
     const exists = existsSync(local);
     const real = exists ? tryRealPath(local) : resolveWithExistingAncestor(local);
     if (!real || !isTargetAllowed(real, exists)) throw buildOutsideError();

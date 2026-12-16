@@ -4,6 +4,16 @@
 
 All notable changes to Sidecar Studio (`antigravity-sidecar-studio`) are documented here. Prebuilt offline archives and SHA-256 checksums for each release are available on [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases).
 
+## [v1.6.6](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.6) (2026-12-16)
+
+- **Markdown local image preview & differentiated placeholders (Issue #14)**:
+  - **Path resolution & workspace boundary**: Added `markdown-image-utils.js` and `markdown-local-images.js` supporting document-relative paths, workspace root-relative paths (`/assets/...`), local absolute paths, and `file://` URIs (including CJK, spaces, and mixed percent-encoded filenames). Preserves Windows drive paths and `file://` URIs across `DOMPurify` via a per-render `renderer.image` `tokenMap`, loads images through `/api/file/raw` into `blob:` URLs with zero CSP relaxation, blocks unauthorized UNC paths before any filesystem call on both frontend and backend (`security.mjs`), and rejects encoded separators (`%2F` / `%5C`) and non-image extensions.
+  - **SVG sanitization & distinct placeholder messages**: Sanitizes `.svg` text with DOMPurify, filters external CSS/attribute `url(...)` references, and serializes standalone XML via `XMLSerializer` before creating `image/svg+xml` blobs. Differentiates loading, not-found (`404`), outside-workspace (`403`), and load-failure placeholders while keeping remote images blocked by default (`viewer.externalImage`).
+  - **Concurrency, caching & lifecycle**: Caps concurrent image fetches (4) and per-image bytes (2 MiB SVG / 20 MiB raster), enforces a 100-entry LRU cache that never evicts mounted image URLs, refreshes mounted images in-place via `onWorkspaceChange()` on workspace updates without discarding editor drafts, and revokes object URLs on decode error or controller destruction.
+- **Real PDF.js Web Worker & frontend/backend sync-blocking fixes (Issue #12 / PR #13, thanks [@liangshengsheng12333](https://github.com/liangshengsheng12333))**:
+  - **Real PDF.js Web Worker**: Removed the main-document `pdf.worker.min.js` script tag so `pdfjs-dist` runs parsing and font transcoding in a real Web Worker; added a visible-page-prioritized serial render queue and `ResizeObserver` baseline checks in `pdf-viewer.js`, and ensured failed loads destroy the worker.
+  - **Lazy trajectory loading & backend I/O**: Switched `trajectory-view.js` to lazy-load on tab activation or step jump; extracted `resolveConversationId` (`lib/conversation-id.mjs`) with a 2s TTL cache, skipped brain discovery on `GET /api/workspace/tree`, added `fileVersionCache` with racy-window guards in `server.mjs`, and filtered ignored/Office-temp watch paths in `WorkspaceWatcher`.
+
 ## [v1.6.5](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.5) (2026-12-15)
 
 - **PPTX region annotation with viewport-independent normalized coordinates, OOXML spatial grounding, and lazy Set-of-Mark (SoM) snapshots (Issue #11)**:

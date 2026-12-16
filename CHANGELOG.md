@@ -4,6 +4,16 @@
 
 本文件记录 Sidecar Studio（`antigravity-sidecar-studio`）所有正式版本的主要变更。各版本离线整合包与 SHA-256 校验信息请前往对应的 [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases) 页面获取。
 
+## [v1.6.6](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.6) (2026-12-16)
+
+- **Markdown 本地图片预览与细分占位提示（Issue #14）**：
+  - **多路径解析与工作区权限边界**：新增 `markdown-image-utils.js` 与 `markdown-local-images.js`，支持文档相对路径、工作区根相对路径（`/assets/...`）、本机绝对路径与 `file://` URI（含中文、空格及混合百分号文件名）；通过 `renderer.image` + 每轮渲染独立的 `tokenMap` 保护 Windows 路径与 `file://` URI 穿过 `DOMPurify`，经现有 `/api/file/raw` 转 `blob:` 加载，不放宽严格 CSP；前后端（含 `security.mjs`）在触达文件系统前拦截未授权 UNC 网络路径，并拒绝编码分隔符（`%2F` / `%5C`）与非图片扩展名。
+  - **SVG 安全净化与占位文案细分**：`.svg` 资源先经 DOMPurify 净化、过滤外部 `url(...)` 并用 `XMLSerializer` 序列化为有效独立 XML 后再生成 `image/svg+xml` Blob；占位文案明确区分「正在加载本地图片」「本地图片不存在」「本地图片超出工作区范围」「本地图片加载失败」，远程图片保持默认屏蔽（`viewer.externalImage`）。
+  - **并发、缓存与生命周期**：限制并发请求上限（4）与单图大小上限（SVG 2 MiB / 位图 20 MiB），实现 100 条 LRU 缓存（跳过当前 DOM 已挂载 URL），支持工作区切换时通过 `onWorkspaceChange()` 实时刷新已挂载图片而不丢失编辑草稿，预览销毁与解码失败时及时 `revokeObjectURL`。
+- **PDF 真实 Web Worker 与前后端同步阻塞治理（Issue #12 / PR #13，感谢 [@liangshengsheng12333](https://github.com/liangshengsheng12333)）**：
+  - **恢复真实 PDF.js Web Worker**：移除主文档中的 `pdf.worker.min.js` 脚本标签，恢复在独立 Web Worker 线程完成 PDF 解析与字体转码；连续滚动模式新增优先可见页的串行渲染队列与 `ResizeObserver` 防重复全量重绘，并在加载失败时销毁 Worker。
+  - **轨迹按需懒加载与后端 I/O 优化**：对话轨迹视图改为切入页签或跳步时按需加载；后端拆分 `resolveConversationId`（`lib/conversation-id.mjs`）并加入 2s TTL 缓存、`GET /api/workspace/tree` 跳过全盘会话扫描，为 `createStudioServer` 增加 `fileVersionCache` 乐观锁缓存，并在 `WorkspaceWatcher` 中过滤忽略目录及 Office 临时文件。
+
 ## [v1.6.5](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.5) (2026-12-15)
 
 - **PPT 预览新增区域框选批注、OOXML 空间反查与惰性 Set-of-Mark (SoM) 标注图（Issue #11）**：

@@ -202,6 +202,8 @@
       stageEl,
       toolbarEl,
       conversationId,
+      getWorkspaceRoots,
+      getWorkspaceGen,
       prevState,
       onStatusBadge,
       onSaveFile,
@@ -223,6 +225,18 @@
     let disposeFontControls = null;
     let flushActiveLiveBlock = null;
     let htmlPreview = null;
+    const isMarkdown = file.category === 'markdown';
+    const isHtml = file.category === 'html';
+    const hasRenderedView = isMarkdown || isHtml;
+    const localImages = isMarkdown && global.WSMarkdownLocalImages?.createController
+      ? global.WSMarkdownLocalImages.createController({
+          file,
+          conversationId,
+          getWorkspaceRoots,
+          getWorkspaceGen,
+          apiFetch,
+        })
+      : null;
     const codeScrollbars = global.WSMarkdownCodeScrollbar?.createController?.();
     const refreshCodeScrollbars = () => codeScrollbars?.refresh();
     const disposeCodeScrollbars = (root) => codeScrollbars?.dispose(root);
@@ -235,6 +249,7 @@
       disposeLiveView?.();
       disposeCodeScrollbars();
       htmlPreview?.destroy();
+      localImages?.destroy();
       if (autoSaveTimer) clearTimeout(autoSaveTimer);
       if (splitPreviewTimer) clearTimeout(splitPreviewTimer);
       if (justSavedTimer) clearTimeout(justSavedTimer);
@@ -249,9 +264,6 @@
     if (!file.mtimeMs && Number.isFinite(hdrMtime) && hdrMtime > 0) {
       file.mtimeMs = hdrMtime;
     }
-    const isMarkdown = file.category === 'markdown';
-    const isHtml = file.category === 'html';
-    const hasRenderedView = isMarkdown || isHtml;
     let truncated = resp.headers.get('X-File-Truncated') === '1';
     let text = hasRenderedView && typeof resp.arrayBuffer === 'function'
       ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(await resp.arrayBuffer())
@@ -368,9 +380,26 @@
         err.code = 'VENDOR_MISSING';
         throw err;
       }
+      const tokenMap = localImages ? new Map() : null;
+      let effectiveRenderer = renderer || null;
+      if (localImages) {
+        const RendererCtor = marked.Renderer || global.marked?.Renderer;
+        effectiveRenderer = renderer ? Object.create(renderer) : (RendererCtor ? new RendererCtor() : null);
+        if (effectiveRenderer) {
+          effectiveRenderer.image = function (arg) {
+            const rawHref = typeof arg === 'string' ? arg : (arg?.href ?? '');
+            const alt = typeof arg === 'string' ? '' : (arg?.text ?? '');
+            const title = typeof arg === 'string' ? '' : (arg?.title ?? '');
+            const id = String(tokenMap.size);
+            tokenMap.set(id, String(rawHref));
+            const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
+            return `<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" data-ws-local-img="${id}" alt="${escapeHtml(alt)}"${titleAttr}>`;
+          };
+        }
+      }
       const rawHtml = token?.type === 'def' ? ''
-        : token && marked.parser ? marked.parser([token], renderer ? { ...marked.defaults, renderer } : undefined)
-        : marked.parse(sourceText.replace(/^\uFEFF/, ''));
+        : token && marked.parser ? marked.parser([token], effectiveRenderer ? { ...marked.defaults, renderer: effectiveRenderer } : undefined)
+        : marked.parse(sourceText.replace(/^\uFEFF/, ''), effectiveRenderer ? { renderer: effectiveRenderer } : undefined);
       const html = global.DOMPurify.sanitize(rawHtml, {
         FORBID_TAGS: [
           'script',
@@ -411,15 +440,19 @@
         }
       }
 
-      for (const img of frag.querySelectorAll('img')) {
-        const src = (img.getAttribute('src') || '').trim();
-        const allowedImg = src.startsWith('data:image/') || src.startsWith('blob:');
-        if (!allowedImg) {
-          const placeholder = document.createElement('span');
-          placeholder.style.cssText =
-            'color:var(--ws-muted);font-size:11.5px;border:1px dashed var(--ws-border);padding:2px 6px;border-radius:4px;';
-          placeholder.textContent = t('viewer.externalImage', { source: img.getAttribute('alt') || src });
-          img.replaceWith(placeholder);
+      if (localImages) {
+        localImages.processFragment(frag, article, { tokenMap });
+      } else {
+        for (const img of frag.querySelectorAll('img')) {
+          const src = (img.getAttribute('src') || '').trim();
+          const allowedImg = src.startsWith('data:image/') || src.startsWith('blob:');
+          if (!allowedImg) {
+            const placeholder = document.createElement('span');
+            placeholder.style.cssText =
+              'color:var(--ws-muted);font-size:11.5px;border:1px dashed var(--ws-border);padding:2px 6px;border-radius:4px;';
+            placeholder.textContent = t('viewer.externalImage', { source: img.getAttribute('alt') || src });
+            img.replaceWith(placeholder);
+          }
         }
       }
 
@@ -1203,6 +1236,7 @@
       },
       isAutoSave: () => autoSave,
       flushSave: (opts) => performSave(opts),
+      onWorkspaceChange: () => localImages?.onWorkspaceChange?.(),
       getState: () => ({
         mdMode,
         codeMode,

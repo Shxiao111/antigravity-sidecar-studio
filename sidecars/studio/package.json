@@ -10,7 +10,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node server.mjs --test && node tests/test-repo-guards.mjs && node tests/test-v2-backend.mjs && node tests/test-v2-frontend.mjs && node tests/test-sticky-code-scrollbar.mjs && node --test tests/test-icons.mjs tests/test-html-preview.mjs tests/test-tab-sessions-api.mjs tests/test-tab-sessions-ui.mjs tests/test-region-annotations-api.mjs tests/test-region-annotations.mjs tests/test-perf-frontend.mjs tests/test-perf-backend.mjs",
+    "test": "node server.mjs --test && node tests/test-repo-guards.mjs && node tests/test-v2-backend.mjs && node tests/test-v2-frontend.mjs && node tests/test-sticky-code-scrollbar.mjs && node --test tests/test-icons.mjs tests/test-html-preview.mjs tests/test-markdown-local-images.mjs tests/test-markdown-local-images-lifecycle.mjs tests/test-tab-sessions-api.mjs tests/test-tab-sessions-ui.mjs tests/test-region-annotations-api.mjs tests/test-region-annotations.mjs tests/test-perf-frontend.mjs tests/test-perf-backend.mjs",
     "test:prop": "node tests/run-property-tests.mjs",
     "icons:sync": "node scripts/sync-icons.mjs",
     "bench": "node tests/bench-hotpaths.mjs"

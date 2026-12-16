@@ -24,6 +24,18 @@
     '.ico': 'image',
   });
 
+  const IMAGE_MIMES = Object.freeze({
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.svg': 'image/svg+xml',
+    '.gif': 'image/gif',
+    '.bmp': 'image/bmp',
+    '.ico': 'image/x-icon',
+    '.avif': 'image/avif',
+  });
+
   function apiFetch(url, options) {
     const f = global.sidecar && typeof global.sidecar.fetch === 'function'
       ? global.sidecar.fetch.bind(global.sidecar)
@@ -100,6 +112,7 @@
 
   global.WSShared = {
     EXT_CATEGORY_MAP,
+    IMAGE_MIMES,
     apiFetch,
     createHttpError,
     escapeHtml,

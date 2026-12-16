@@ -11,7 +11,7 @@
   const MAX_CANVAS_PIXELS = 32 * 1024 * 1024;
   const MAX_EXPORT_BYTES = 128 * 1024 * 1024;
   const OVERWRITE_EXTS = ['.png', '.jpg', '.jpeg', '.webp'];
-  const IMAGE_MIMES = {
+  const IMAGE_MIMES = global.WSShared?.IMAGE_MIMES || {
     '.png': 'image/png',
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
@@ -20,6 +20,7 @@
     '.gif': 'image/gif',
     '.bmp': 'image/bmp',
     '.ico': 'image/x-icon',
+    '.avif': 'image/avif',
   };
   const IDENTITY = [1, 0, 0, 1, 0, 0];
   const PIN_COLOR = '#1677ff';
