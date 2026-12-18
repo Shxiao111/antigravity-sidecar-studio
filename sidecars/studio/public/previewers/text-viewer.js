@@ -54,11 +54,7 @@
 
   function parseMarkdownBlocks(source) {
     const eol = source.includes('\r\n') ? '\r\n' : source.includes('\r') ? '\r' : '\n';
-    const crlfOffsets = [];
-    const normalized = source.replace(/\r\n?/g, (ending, offset) => {
-      if (ending.length === 2) crlfOffsets.push(offset - crlfOffsets.length);
-      return '\n';
-    });
+    const { normalized, sourceOffset } = global.WSShared.normalizeTextWithOffsets(source);
     let leadingSpace = normalized.startsWith('\uFEFF') ? '\uFEFF' : '';
     const input = normalized.slice(leadingSpace.length);
     const blocks = [];
@@ -78,13 +74,6 @@
       }
     }
 
-    // Map the normalized token boundaries back to the original string. This
-    // also preserves mixed EOLs and whitespace-only lines between blocks.
-    let crlfIndex = 0;
-    function sourceOffset(offset) {
-      while (crlfOffsets[crlfIndex] < offset) crlfIndex += 1;
-      return offset + crlfIndex;
-    }
     let offset = leadingSpace.length;
     const leadingSource = source.slice(0, sourceOffset(offset));
     for (const block of blocks) {
@@ -97,6 +86,10 @@
       offset += block.raw.length;
       block.content = block.initialContent = block.raw.slice(0, contentLength);
       block.sourceContent = source.slice(start, contentEnd);
+      block.currentSource = block.sourceContent;
+      block.formatState = global.WSShared?.createTextFormatState
+        ? { ...global.WSShared.createTextFormatState(block.sourceContent, { hasBom: false }), defaultEol: eol }
+        : { hasBom: false, defaultEol: eol };
       block.trailing = source.slice(contentEnd, sourceOffset(offset));
       block.start = start;
     }
@@ -104,35 +97,53 @@
   }
 
   function joinMarkdownBlocks(doc) {
-    const parts = [doc.leadingSource];
-    let offset = doc.leadingSource.length;
+    const parts = [];
+    let offset = 0;
+    let lastChar = '';
+    const appendRaw = (str) => {
+      if (!str) return;
+      if (lastChar === '\r' && str.startsWith('\n')) {
+        parts.push('\n');
+        offset += 1;
+      }
+      parts.push(str);
+      offset += str.length;
+      lastChar = str.at(-1) || lastChar;
+    };
+    appendRaw(doc.leadingSource);
     let previous = null;
     for (const block of doc.blocks) {
-      const changed = block.content !== block.initialContent;
+      const changed = block.content !== block.initialContent ||
+        (block.currentSource != null && block.currentSource !== block.sourceContent);
       if ((changed || block.inserted) && !block.content.trim()) continue;
 
       if (!previous && block.inserted && /[ \t]$/.test(doc.leadingSpace)) {
         // Complete an existing blank line before writing the first paragraph.
-        parts.push(doc.eol);
-        offset += doc.eol.length;
+        appendRaw(doc.eol);
       } else if (previous && (previous.inserted || block.inserted)) {
-        const tail = parts.at(-1);
+        const tail = parts.at(-1) || '';
         const newline = /(?:\r\n?|\n)[ \t]*$/;
         const lastBreak = newline.exec(tail);
         const separator = !lastBreak ? doc.eol.repeat(2)
           : newline.test(tail.slice(0, lastBreak.index)) ? '' : doc.eol;
-        parts.push(separator);
-        offset += separator.length;
+        appendRaw(separator);
       }
 
       block.start = offset;
-      const content = changed ? block.content.replace(/\n/g, doc.eol) : block.sourceContent;
-      const raw = content + block.trailing;
-      parts.push(raw);
-      offset += raw.length;
+      const content = block.currentSource != null
+        ? block.currentSource
+        : (changed
+          ? global.WSShared.applyNormalizedTextEdit(block.sourceContent, block.content, block.formatState || { hasBom: false, defaultEol: doc.eol })
+          : block.sourceContent);
+      const raw = global.WSShared?.safeJoinRawText
+        ? global.WSShared.safeJoinRawText(content, block.trailing)
+        : (content.endsWith('\r') && block.trailing.startsWith('\n') ? `${content}\n${block.trailing}` : content + block.trailing);
+      appendRaw(raw);
       previous = block;
     }
-    return !previous && doc.blocks.some((block) => !block.inserted) ? '' : parts.join('');
+    return !previous && doc.blocks.some((block) => !block.inserted)
+      ? (doc.leadingSource.startsWith('\uFEFF') ? '\uFEFF' : '')
+      : parts.join('');
   }
 
   function markdownTaskOffsets(token, source = token?.raw) {
@@ -265,9 +276,22 @@
       file.mtimeMs = hdrMtime;
     }
     let truncated = resp.headers.get('X-File-Truncated') === '1';
-    let text = hasRenderedView && typeof resp.arrayBuffer === 'function'
-      ? new TextDecoder('utf-8', { ignoreBOM: true }).decode(await resp.arrayBuffer())
-      : await resp.text();
+    let decoded;
+    if (typeof resp.arrayBuffer === 'function' && typeof global.WSShared?.decodeTextBytes === 'function') {
+      decoded = global.WSShared.decodeTextBytes(await resp.arrayBuffer(), { truncated });
+    } else {
+      const rawText = await resp.text();
+      decoded = {
+        text: rawText,
+        encoding: 'utf8',
+        hasBom: rawText.startsWith('\uFEFF'),
+        isValidUtf8: true,
+        editable: !truncated,
+        unsupportedEncoding: false,
+      };
+    }
+    let text = decoded.text;
+    const unsupportedEncoding = Boolean(decoded.unsupportedEncoding);
     if (destroyed) return { getState: () => ({}), destroy: textDestroy };
 
     if (text.length > MAX_TEXT_BYTES) {
@@ -275,14 +299,20 @@
       truncated = true;
     }
 
-    const canEdit = Boolean(onSaveFile) && !truncated;
+    const textFormat = typeof global.WSShared?.createTextFormatState === 'function'
+      ? global.WSShared.createTextFormatState(text, { hasBom: decoded.hasBom })
+      : { hasBom: decoded.hasBom || text.startsWith('\uFEFF'), defaultEol: text.includes('\r\n') ? '\r\n' : '\n' };
+
+    const canEdit = Boolean(onSaveFile) && !truncated && !unsupportedEncoding;
     ctx.onLoaded?.(resp.headers);
     let baseText = text;
-    if (!truncated) global.WSRevisionStore?.record?.(file.path, { version: file.version || '', mtimeMs: file.mtimeMs, content: text, source: 'opened' });
+    if (!truncated && !unsupportedEncoding) {
+      global.WSRevisionStore?.record?.(file.path, { version: file.version || '', mtimeMs: file.mtimeMs, content: text, source: 'opened' });
+    }
     let mdMode = prevState?.mdMode || 'rendered'; // 'rendered' | 'live' | 'edit' | 'split' | 'source'
     if (!canEdit && mdMode !== 'source') mdMode = 'rendered';
     if (isHtml && !['rendered', 'edit', 'split', 'source'].includes(mdMode)) mdMode = 'rendered';
-    let codeMode = prevState?.codeMode || 'view'; // 'view' | 'edit'
+    let codeMode = canEdit ? (prevState?.codeMode || 'view') : 'view'; // 'view' | 'edit'
     let softWrap = prevState?.softWrap !== false;
     let autoSave = prevState?.autoSave !== false;
     let dirty = false;
@@ -480,12 +510,17 @@
     }
 
     function showTruncatedWarning(container = stageEl) {
-      if (truncated) {
+      if (!truncated && !unsupportedEncoding) return;
+      const messages = [];
+      if (unsupportedEncoding) messages.push(t('text.unsupportedEncoding'));
+      if (truncated) messages.push(t('text.truncated'));
+      for (const msg of messages) {
         const warn = document.createElement('div');
+        warn.className = 'ws-text-readonly-banner';
         warn.style.cssText =
           'display:flex;align-items:center;gap:6px;padding:6px 12px;background:rgba(245,158,11,0.16);border-bottom:1px solid var(--ws-border);font-size:11.5px;';
         const warnIcon = global.WSIcons?.render ? global.WSIcons.render('ui-warn', { size: 13 }) : '';
-        warn.innerHTML = `${warnIcon}<span>${escapeHtml(t('text.truncated'))}</span>`;
+        warn.innerHTML = `${warnIcon}<span>${escapeHtml(msg)}</span>`;
         container.appendChild(warn);
       }
     }
@@ -494,12 +529,13 @@
       stageEl.innerHTML = '';
       showTruncatedWarning();
 
-      const lines = text.split(/\r?\n/);
+      const displayText = text.replace(/^\uFEFF/, '');
+      const lines = displayText.split(/\r?\n/);
       const extLang = file.ext?.replace(/^\./, '') || '';
       let tokens;
       if (global.hljs && lines.length <= 4000) {
         try {
-          tokens = (global.hljs.getLanguage(extLang) ? global.hljs.highlight(text, { language: extLang }) : global.hljs.highlightAuto(text))._emitter?.rootNode;
+          tokens = (global.hljs.getLanguage(extLang) ? global.hljs.highlight(displayText, { language: extLang }) : global.hljs.highlightAuto(displayText))._emitter?.rootNode;
         } catch {}
       }
 
@@ -593,7 +629,10 @@
           }
         });
       }
-      stageEl.replaceChildren(article);
+      stageEl.replaceChildren();
+      showTruncatedWarning(stageEl);
+      stageEl.appendChild(article);
+      localImages?.pruneDisconnected?.();
       mountCodeScrollbars(article);
       stageEl.scrollTop = scrollTop;
       disposeOutline = global.WSMdOutline?.mount(toolbarEl, article);
@@ -636,8 +675,37 @@
         scheduleAutoSave();
       }
 
-      function syncActiveEditor() {
-        activeEdit.block.content = activeEdit.textarea.value;
+      function syncActiveEditor({ event = null, rawReplacements = null } = {}) {
+        const nextContent = activeEdit.textarea.value;
+        const block = activeEdit.block;
+        const eventInputType = typeof event?.inputType === 'string' && event.inputType ? event.inputType : '';
+        const editHint = {
+          ...(activeEdit.pendingEditHint || {}),
+          inputType: eventInputType || activeEdit.pendingEditHint?.inputType || '',
+          afterStart: activeEdit.textarea.selectionStart,
+          afterEnd: activeEdit.textarea.selectionEnd,
+        };
+        activeEdit.pendingEditHint = null;
+        if (!block.formatState) {
+          block.formatState = global.WSShared?.createTextFormatState
+            ? { ...global.WSShared.createTextFormatState(block.sourceContent, { hasBom: false }), defaultEol: doc.eol }
+            : { hasBom: false, defaultEol: doc.eol };
+        }
+        if (Array.isArray(rawReplacements) && global.WSShared?.applyNormalizedTextReplacements) {
+          block.currentSource = global.WSShared.applyNormalizedTextReplacements(
+            block.currentSource ?? block.sourceContent,
+            rawReplacements,
+            block.formatState
+          );
+        } else {
+          block.currentSource = global.WSShared.applyNormalizedTextEdit(
+            block.currentSource ?? block.sourceContent,
+            nextContent,
+            block.formatState,
+            editHint
+          );
+        }
+        block.content = nextContent;
         syncDocToText();
       }
 
@@ -707,6 +775,7 @@
               sourceIndex += 1;
             }
             block.sourceContent = block.sourceContent.slice(0, sourceIndex) + state + block.sourceContent.slice(sourceIndex + 1);
+            block.currentSource = block.sourceContent;
             block.content = block.initialContent = block.content.slice(0, offset) + state + block.content.slice(offset + 1);
             task.checked = checkbox.checked;
             syncDocToText();
@@ -733,7 +802,10 @@
         blockEl.classList.remove('is-editing');
         if (blockEl.isConnected) disposeCodeScrollbars(blockEl);
         blockEl.replaceChildren(renderedEl);
-        if (blockEl.isConnected) mountCodeScrollbars(renderedEl);
+        if (blockEl.isConnected) {
+          mountCodeScrollbars(renderedEl);
+          localImages?.pruneDisconnected?.();
+        }
       }
 
       function activateBlockEdit(index, caretPos = 'end') {
@@ -760,17 +832,20 @@
         const edit = { block, blockEl, textarea: ta, composing: false };
         activeEdit = edit;
 
-        function applyInput() {
+        function applyInput(opts = {}) {
           if (activeEdit !== edit) return;
           resizeBlockEditor(ta);
-          if (!edit.composing) syncActiveEditor();
+          if (!edit.composing) syncActiveEditor(opts);
         }
 
         function wrapSelection(marker) {
           const { selectionStart: start, selectionEnd: end, value } = ta;
+          const rawReplacements = start === end
+            ? [{ start, end, text: marker + marker }]
+            : [{ start, end: start, text: marker }, { start: end, end, text: marker }];
           ta.setRangeText(marker + value.slice(start, end) + marker, start, end, 'end');
           ta.setSelectionRange(start + marker.length, end + marker.length);
-          applyInput();
+          applyInput({ rawReplacements });
         }
 
         function toggleLines(prefix, heading = false) {
@@ -781,17 +856,36 @@
           const to = lineEnd === -1 ? value.length : lineEnd;
           const lines = value.slice(from, to).split('\n');
           const remove = lines.every((line) => line.startsWith(prefix));
+          const rawReplacements = [];
+          let lineOffset = from;
           const updated = lines.map((line) => {
-            if (remove) return line.slice(prefix.length);
-            if (heading) return prefix + line.replace(/^#{1,6}(?:[ \t]+|$)/, '');
-            return line.startsWith(prefix) ? line : prefix + line;
+            let nextLine;
+            if (remove) {
+              rawReplacements.push({ start: lineOffset, end: lineOffset + prefix.length, text: '' });
+              nextLine = line.slice(prefix.length);
+            } else if (heading) {
+              const headingMatch = line.match(/^#{1,6}(?:[ \t]+|$)/);
+              rawReplacements.push({
+                start: lineOffset,
+                end: lineOffset + (headingMatch ? headingMatch[0].length : 0),
+                text: prefix,
+              });
+              nextLine = prefix + line.slice(headingMatch ? headingMatch[0].length : 0);
+            } else if (line.startsWith(prefix)) {
+              nextLine = line;
+            } else {
+              rawReplacements.push({ start: lineOffset, end: lineOffset, text: prefix });
+              nextLine = prefix + line;
+            }
+            lineOffset += line.length + 1;
+            return nextLine;
           }).join('\n');
           ta.setRangeText(updated, from, to, 'select');
           if (start === end) {
             const caret = Math.max(from, start + updated.length - (to - from));
             ta.setSelectionRange(caret, caret);
           }
-          applyInput();
+          applyInput({ rawReplacements });
         }
 
         function addButton(label, action, className = '') {
@@ -821,6 +915,13 @@
         }, 'is-danger');
         addButton(t('common.done'), () => commitActiveBlock(), 'is-primary');
 
+        ta.addEventListener('beforeinput', (e) => {
+          edit.pendingEditHint = {
+            beforeStart: ta.selectionStart,
+            beforeEnd: ta.selectionEnd,
+            inputType: typeof e?.inputType === 'string' ? e.inputType : '',
+          };
+        });
         ta.addEventListener('compositionstart', () => { edit.composing = true; });
         ta.addEventListener('compositionend', () => {
           edit.composing = false;
@@ -829,7 +930,7 @@
         });
         ta.addEventListener('input', (e) => {
           if (e.isComposing) resizeBlockEditor(ta);
-          else applyInput();
+          else applyInput({ event: e });
         });
         ta.addEventListener('keydown', (e) => {
           if (e.isComposing || e.keyCode === 229 || edit.composing) return;
@@ -837,7 +938,10 @@
           const key = e.key.toLowerCase();
           if (key === 'tab' && !e.shiftKey) {
             e.preventDefault();
-            ta.setRangeText('  ', ta.selectionStart, ta.selectionEnd, 'end');
+            const start = ta.selectionStart ?? 0;
+            const end = ta.selectionEnd ?? 0;
+            edit.pendingEditHint = { beforeStart: start, beforeEnd: end, inputType: 'insertText' };
+            ta.setRangeText('  ', start, end, 'end');
             applyInput();
           } else if (command && (key === 'b' || key === 'i' || key === 'e')) {
             e.preventDefault();
@@ -862,6 +966,7 @@
         blockEl.classList.add('is-editing');
         disposeCodeScrollbars(blockEl);
         blockEl.replaceChildren(bar, ta);
+        localImages?.pruneDisconnected?.();
         resizeBlockEditor(ta);
         ta.focus({ preventScroll: true });
         const caret = caretPos === 'start' ? 0 : ta.value.length;
@@ -910,7 +1015,10 @@
         flushActiveLiveBlock = null;
         disposeLiveView = null;
       };
-      stageEl.replaceChildren(article);
+      stageEl.replaceChildren();
+      showTruncatedWarning(stageEl);
+      stageEl.appendChild(article);
+      localImages?.pruneDisconnected?.();
       mountCodeScrollbars(article);
       stageEl.scrollTop = scrollTop;
       if (doc.blocks[focusBlockIndex]) activateBlockEdit(focusBlockIndex, caretPos);
@@ -925,7 +1033,7 @@
       ta.className = 'ws-text-editor';
       if (isMarkdown) ta.classList.add('is-md-file');
       ta.spellcheck = false;
-      ta.value = text;
+      ta.value = global.WSShared?.toTextareaValue ? global.WSShared.toTextareaValue(text, textFormat) : text;
 
       let previewArticle = null;
       if (split) {
@@ -936,7 +1044,7 @@
         const rightPane = document.createElement('div');
         rightPane.className = 'ws-editor-pane';
         if (isHtml) {
-          htmlPreview.mount(rightPane, text);
+          htmlPreview.mount(rightPane, text.replace(/^\uFEFF/, ''));
         } else {
           previewArticle = document.createElement('article');
           previewArticle.className = 'ws-md-body';
@@ -949,8 +1057,19 @@
         shell.appendChild(ta);
       }
 
-      const handleTextUpdate = () => {
-        text = ta.value;
+      let pendingEditHint = null;
+      const handleTextUpdate = (e = null) => {
+        const eventInputType = typeof e?.inputType === 'string' && e.inputType ? e.inputType : '';
+        const editHint = {
+          ...(pendingEditHint || {}),
+          inputType: eventInputType || pendingEditHint?.inputType || '',
+          afterStart: ta.selectionStart,
+          afterEnd: ta.selectionEnd,
+        };
+        pendingEditHint = null;
+        text = global.WSShared?.applyNormalizedTextEdit
+          ? global.WSShared.applyNormalizedTextEdit(text, ta.value, textFormat, editHint)
+          : ta.value;
         dirty = true;
         editSeq += 1;
         updateSaveUi();
@@ -961,23 +1080,32 @@
             splitPreviewTimer = null;
             if (destroyed) return;
             if (isHtml) {
-              htmlPreview.update(text);
+              htmlPreview.update(text.replace(/^\uFEFF/, ''));
               return;
             }
             const snapshot = codeScrollbars?.snapshot() || [];
             disposeCodeScrollbars();
             renderMarkdownInto(previewArticle);
+            localImages?.pruneDisconnected?.();
             mountCodeScrollbars(previewArticle, snapshot);
           }, 60);
         }
       };
 
+      ta.addEventListener('beforeinput', (e) => {
+        pendingEditHint = {
+          beforeStart: ta.selectionStart,
+          beforeEnd: ta.selectionEnd,
+          inputType: typeof e?.inputType === 'string' ? e.inputType : '',
+        };
+      });
       ta.addEventListener('input', handleTextUpdate);
       ta.addEventListener('keydown', (e) => {
         if (e.key === 'Tab') {
           e.preventDefault();
           const start = ta.selectionStart ?? 0;
           const end = ta.selectionEnd ?? 0;
+          pendingEditHint = { beforeStart: start, beforeEnd: end, inputType: 'insertText' };
           ta.setRangeText('  ', start, end, 'end');
           handleTextUpdate();
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -987,7 +1115,10 @@
       });
 
       stageEl.appendChild(shell);
-      if (previewArticle) mountCodeScrollbars(previewArticle);
+      if (previewArticle) {
+        localImages?.pruneDisconnected?.();
+        mountCodeScrollbars(previewArticle);
+      }
       if (autoFocus) ta.focus();
     };
 
@@ -1028,20 +1159,23 @@
           renderLiveMarkdownView();
         } else if (mdMode === 'edit' && canEdit) {
           renderEditorView({ autoFocus });
+          localImages?.clearMounted?.();
         } else if (mdMode === 'split' && canEdit) {
           renderEditorView({ split: true, autoFocus });
         } else if (mdMode === 'source') {
           renderCodeView();
+          localImages?.clearMounted?.();
         } else if (isHtml) {
           stageEl.replaceChildren();
-          if (truncated) {
+          const htmlBody = text.replace(/^\uFEFF/, '');
+          if (truncated || unsupportedEncoding) {
             const panel = document.createElement('div');
             panel.className = 'ws-html-preview-panel';
             stageEl.appendChild(panel);
             showTruncatedWarning(panel);
-            htmlPreview.mount(panel, text);
+            htmlPreview.mount(panel, htmlBody);
           } else {
-            htmlPreview.mount(stageEl, text);
+            htmlPreview.mount(stageEl, htmlBody);
           }
         } else {
           renderMarkdownView();
@@ -1167,6 +1301,20 @@
         if (editor) resizeBlockEditor(editor);
         refreshCodeScrollbars();
       });
+      if (localImages) {
+        const refreshImgBtn = document.createElement('button');
+        refreshImgBtn.type = 'button';
+        refreshImgBtn.className = 'ws-btn-ghost';
+        refreshImgBtn.dataset.action = 'refresh-local-images';
+        refreshImgBtn.title = t('text.refreshImagesTitle');
+        const refreshIcon = global.WSIcons?.render ? global.WSIcons.render('ui-refresh', { size: 12 }) : '';
+        refreshImgBtn.innerHTML = `${refreshIcon}<span>${escapeHtml(t('text.refreshImages'))}</span>`;
+        refreshImgBtn.addEventListener('mousedown', (e) => e.preventDefault());
+        refreshImgBtn.addEventListener('click', () => {
+          localImages.invalidatePaths([], { forceAll: true });
+        });
+        right.appendChild(refreshImgBtn);
+      }
     }
 
     const copyBtn = document.createElement('button');
@@ -1179,7 +1327,7 @@
     setCopyLabel(t('text.copyAll'));
     copyBtn.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(text);
+        await navigator.clipboard.writeText(text.replace(/^\uFEFF/, ''));
         copyBtn.textContent = t('text.copied');
         setTimeout(() => {
           setCopyLabel(t('text.copyAll'));
@@ -1194,7 +1342,7 @@
       if (document.querySelector('dialog[open]')) return;
       if (destroyed || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.target?.classList?.contains('ws-md-block-editor')) return;
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (canEdit && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         if (isEditingMode() || dirty) {
           e.preventDefault();
           performSave({ silent: false });
@@ -1237,6 +1385,9 @@
       isAutoSave: () => autoSave,
       flushSave: (opts) => performSave(opts),
       onWorkspaceChange: () => localImages?.onWorkspaceChange?.(),
+      onWorkspaceFilesChanged: (info) => localImages?.onWorkspaceFilesChanged?.(info),
+      getReferencedWorkspaceRoots: () => localImages?.getReferencedRoots?.() || [],
+      refreshLocalImages: () => localImages?.invalidatePaths?.([], { forceAll: true }),
       getState: () => ({
         mdMode,
         codeMode,

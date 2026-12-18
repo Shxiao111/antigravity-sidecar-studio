@@ -91,15 +91,20 @@
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     if (response.headers.get('X-File-Truncated') === '1') throw new Error(t('large', 'Too large to compare safely.'));
     const bytes = await response.arrayBuffer();
-    let content;
+    let content, unsupportedEncoding = false;
     if (/\.csv$/i.test(view.file.path)) {
       try { content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
-      catch { content = new TextDecoder('gb18030').decode(bytes); }
-    } else content = new TextDecoder('utf-8', {
-      ignoreBOM: ['markdown', 'html'].includes(view.file.category),
-    }).decode(bytes);
+      catch {
+        unsupportedEncoding = true;
+        content = new TextDecoder('gb18030').decode(bytes);
+      }
+    } else if (typeof global.WSShared?.decodeTextBytes === 'function') {
+      ({ text: content, unsupportedEncoding } = global.WSShared.decodeTextBytes(bytes));
+    } else {
+      content = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+    }
     const stamp = response.headers.get('X-File-Mtime');
-    return { content, path: view.file.path, version: response.headers.get('X-File-Version') || '', mtimeMs: stamp == null ? null : Number(stamp) };
+    return { content, unsupportedEncoding, path: view.file.path, version: response.headers.get('X-File-Version') || '', mtimeMs: stamp == null ? null : Number(stamp) };
   }
 
   function lineCell(row, spans) {
@@ -202,8 +207,12 @@
       if (typeof left !== 'string' || typeof right !== 'string') throw new Error(t('missing', 'Revision unavailable.'));
       const result = global.WSDiffEngine.computeDiff(left, right);
       draw(view, result);
+      if (disk?.unsupportedEncoding) {
+        const warning = global.WSI18n?.t('text.unsupportedEncoding') || 'Unsupported text encoding. Overwrite disabled.';
+        view.body.prepend(element('aside', warning, 'ws-text-readonly-banner'));
+      }
       view.reviewed = disk; view.draft = versions[0] === 'draft' ? left : right;
-      view.overwrite.disabled = !(external && disk && versions.includes('draft') && ctrl?.isDirty?.() && !result.truncated && (disk.version || Number.isFinite(disk.mtimeMs)));
+      view.overwrite.disabled = !(external && disk && !disk.unsupportedEncoding && versions.includes('draft') && ctrl?.isDirty?.() && !result.truncated && (disk.version || Number.isFinite(disk.mtimeMs)));
     } catch (error) {
       if (valid(view) && !request.signal.aborted) view.summary.textContent = error.message;
     }
@@ -256,7 +265,7 @@
     view.summary = element('output'); view.body = element('div');
     head.append(view.summary, view.prev, view.next, button('close', 'Close', close));
     view.overwrite = button('overwrite', 'Overwrite Disk with Draft', async () => {
-      if (!valid(view) || !matches(view.reviewed, external)) return;
+      if (!valid(view) || view.reviewed?.unsupportedEncoding || !matches(view.reviewed, external)) return;
       if (ctrl.getDraftContent?.() !== view.draft) { settle('cancel'); render(view); return; }
       if (pending) { settle('overwrite'); close(); return; }
       const token = approval = { ...view.reviewed, content: view.draft };

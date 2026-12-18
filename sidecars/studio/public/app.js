@@ -86,7 +86,22 @@
     searchQuery: '',
     expandedDirs: new Set(),
     dirCache: new Map(),
-    watchRev: 0,
+    watchRevs: new Map(),
+    watchDegraded: new Map(),
+    watchLastDegradedCheck: new Map(),
+    watchRootInFlight: new Set(),
+    watchRootReqSeq: new Map(),
+    watchTreeDirty: false,
+    treeReloadSeq: 0,
+    treeCommittedSeq: 0,
+    treeRenderSeq: 0,
+    treeDirSeq: 0,
+    dirFetchSeq: new Map(),
+    dirCommittedSeq: new Map(),
+    pendingTreeDirs: [],
+    watchPollInFlight: false,
+    watchPollSeq: 0,
+    watchPollWorkspaceGen: 0,
     activeFile: null,
     loadedBaseVersion: '', loadedBaseMtimeMs: null, loadedBaseSig: '',
     observedDiskVersion: '', observedDiskMtimeMs: null, observedDiskSig: '',
@@ -409,10 +424,41 @@
     return res.json();
   }
 
-  async function getJson(url) {
-    const res = await apiFetch(url, { method: 'GET' });
-    if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
+  async function getJson(url, options = {}) {
+    const res = await apiFetch(url, { method: 'GET', ...options });
+    if (!res.ok) {
+      const err = new Error(`${url}: HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return res.json();
+  }
+
+  const TREE_DEFAULT_TIMEOUT_MS = 5000;
+
+  function getTreeTimeoutMs() {
+    return Number(global.WS_TREE_TIMEOUT_MS) > 0 ? Number(global.WS_TREE_TIMEOUT_MS) : TREE_DEFAULT_TIMEOUT_MS;
+  }
+
+  async function getJsonWithTimeout(url, timeoutMs = 0) {
+    if (!(timeoutMs > 0)) return getJson(url);
+    const ctrl = typeof global.AbortController === 'function' ? new global.AbortController() : null;
+    let timer = null;
+    try {
+      const reqPromise = getJson(url, ctrl ? { signal: ctrl.signal } : {});
+      reqPromise.catch(() => {});
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try { ctrl?.abort(); } catch {}
+          const err = new Error(`${url}: Timeout after ${timeoutMs}ms`);
+          err.code = 'REQUEST_TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+      });
+      return await Promise.race([reqPromise, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   // ---------- Appearance Preferences ----------
@@ -683,15 +729,41 @@
   })();
 
   // ---------- File Tree ----------
-  async function fetchDir(dirPath) {
-    if (!state.activeRoot) return [];
-    const data = await getJson(
-      `/api/workspace/tree?root=${encodeURIComponent(state.activeRoot)}&dir=${encodeURIComponent(
+  function bumpDirFetchSeq(dirPath) {
+    const next = ++state.treeDirSeq;
+    state.dirFetchSeq.set(dirPath, next);
+    return next;
+  }
+
+  async function fetchDir(dirPath, {
+    root = state.activeRoot,
+    timeoutMs = getTreeTimeoutMs(),
+    commitCache = true,
+    expectedReloadSeq = null,
+    expectedDirSeq = null,
+  } = {}) {
+    if (!root) return [];
+    const reqSeq = expectedReloadSeq ?? state.treeReloadSeq;
+    const dirSeq = expectedDirSeq ?? bumpDirFetchSeq(dirPath);
+    const data = await getJsonWithTimeout(
+      `/api/workspace/tree?root=${encodeURIComponent(root)}&dir=${encodeURIComponent(
         dirPath
-      )}&showIgnored=${state.showIgnored ? '1' : '0'}`
+      )}&showIgnored=${state.showIgnored ? '1' : '0'}`,
+      timeoutMs
     );
     const items = data.items || [];
-    state.dirCache.set(dirPath, items);
+    if (
+      commitCache &&
+      state.activeRoot === root &&
+      state.treeReloadSeq === reqSeq &&
+      state.dirFetchSeq.get(dirPath) === dirSeq
+    ) {
+      state.dirCache.set(dirPath, items);
+      state.dirCommittedSeq.set(dirPath, dirSeq);
+      if (state.pendingTreeDirs.includes(dirPath)) {
+        state.pendingTreeDirs = state.pendingTreeDirs.filter((d) => d !== dirPath);
+      }
+    }
     return items;
   }
 
@@ -759,15 +831,39 @@
 
     row.addEventListener('click', async () => {
       if (item.isDir) {
+        const targetRoot = state.activeRoot;
+        const reqSeq = state.treeReloadSeq;
+        const dirSeq = bumpDirFetchSeq(item.path);
         if (state.expandedDirs.has(item.path)) {
           state.expandedDirs.delete(item.path);
         } else {
           state.expandedDirs.add(item.path);
           if (!state.dirCache.has(item.path)) {
-            await fetchDir(item.path);
+            try {
+              await fetchDir(item.path, { root: targetRoot, expectedReloadSeq: reqSeq, expectedDirSeq: dirSeq });
+            } catch {
+              if (
+                state.activeRoot === targetRoot &&
+                state.treeReloadSeq === reqSeq &&
+                state.dirFetchSeq.get(item.path) === dirSeq
+              ) {
+                state.watchTreeDirty = true;
+                if (!state.pendingTreeDirs.includes(item.path)) {
+                  state.pendingTreeDirs.push(item.path);
+                }
+              }
+              return;
+            }
           }
         }
-        renderTree();
+        if (
+          state.activeRoot !== targetRoot ||
+          state.treeReloadSeq !== reqSeq ||
+          state.dirFetchSeq.get(item.path) !== dirSeq
+        ) {
+          return;
+        }
+        renderTree({ expectedReloadSeq: reqSeq, expectedRoot: targetRoot });
       } else {
         await openFilePreview(item);
         if (isNarrowViewport()) {
@@ -795,7 +891,17 @@
     }
   }
 
-  async function renderTree() {
+  async function renderTree({ timeoutMs = getTreeTimeoutMs(), skipFetch = false, expectedReloadSeq = null, expectedRoot = null, rethrowTimeout = false } = {}) {
+    const renderRoot = expectedRoot ?? state.activeRoot;
+    const renderSeq = expectedReloadSeq ?? state.treeReloadSeq;
+    const renderQuery = state.searchQuery;
+    const renderId = ++state.treeRenderSeq;
+    const isStaleRender = () =>
+      state.treeRenderSeq !== renderId ||
+      state.activeRoot !== renderRoot ||
+      state.treeReloadSeq !== renderSeq ||
+      state.searchQuery !== renderQuery;
+    if (isStaleRender()) return;
     const container = $('treeContainer');
     container.innerHTML = '';
 
@@ -812,11 +918,13 @@
 
     if (state.searchQuery) {
       try {
-        const res = await getJson(
+        const res = await getJsonWithTimeout(
           `/api/workspace/search?root=${encodeURIComponent(state.activeRoot)}&q=${encodeURIComponent(
             state.searchQuery
-          )}&showIgnored=${state.showIgnored ? '1' : '0'}`
+          )}&showIgnored=${state.showIgnored ? '1' : '0'}`,
+          timeoutMs
         );
+        if (isStaleRender()) return;
         const items = res.items || [];
         if (!items.length) {
           container.innerHTML = `<div class="ws-tree-empty">${escapeHtml(t('tree.noMatches'))}</div>`;
@@ -832,13 +940,27 @@
           container.appendChild(note);
         }
       } catch (err) {
+        if (isStaleRender()) return;
         container.innerHTML = `<div class="ws-tree-empty">${escapeHtml(t('tree.searchFailed', { error: err.message }))}</div>`;
+        if (rethrowTimeout && err?.code === 'REQUEST_TIMEOUT') throw err;
       }
       return;
     }
 
-    if (!state.dirCache.has(state.activeRoot)) {
-      await fetchDir(state.activeRoot);
+    if (!state.dirCache.has(state.activeRoot) && !skipFetch) {
+      try {
+        await fetchDir(state.activeRoot, { root: renderRoot, timeoutMs, expectedReloadSeq: renderSeq });
+        if (isStaleRender()) return;
+      } catch (err) {
+        if (isStaleRender()) return;
+        state.watchTreeDirty = true;
+        if (!state.pendingTreeDirs.includes(renderRoot)) {
+          state.pendingTreeDirs.unshift(renderRoot);
+        }
+        container.innerHTML = `<div class="ws-tree-empty">${escapeHtml(t('tree.empty'))}</div>`;
+        if (rethrowTimeout && err?.code === 'REQUEST_TIMEOUT') throw err;
+        return;
+      }
     }
     const rootItems = state.dirCache.get(state.activeRoot) || [];
     if (!rootItems.length) {
@@ -853,18 +975,173 @@
     tabSessionsCtrl?.renderWelcomeRecents(rootItems);
   }
 
-  async function reloadExpandedDirs() {
-    if (!state.activeRoot) return;
-    const dirs = [state.activeRoot, ...Array.from(state.expandedDirs)];
-    state.dirCache.clear();
-    for (const d of dirs) {
+  async function reloadExpandedDirs({ timeoutMs = getTreeTimeoutMs(), resume = false } = {}) {
+    const targetRoot = state.activeRoot;
+    if (!targetRoot) {
+      state.treeReloadSeq += 1;
+      state.pendingTreeDirs = [];
+      state.watchTreeDirty = false;
+      return { ok: true, timedOut: false, reloadSeq: state.treeReloadSeq };
+    }
+    const allDirs = [targetRoot, ...Array.from(state.expandedDirs)];
+    const existingPending = state.pendingTreeDirs.filter((d) => d === targetRoot || state.expandedDirs.has(d));
+    const isPendingResume = Boolean(resume && existingPending.length > 0);
+    const reloadSeq = isPendingResume ? state.treeReloadSeq : ++state.treeReloadSeq;
+    const isCurrentReload = () => state.treeReloadSeq === reloadSeq && state.activeRoot === targetRoot;
+    const batchStartDirSeq = state.treeDirSeq;
+    let dirs;
+    if (isPendingResume) {
+      dirs = existingPending;
+    } else if (existingPending.length > 0) {
+      const pendingSet = new Set(existingPending);
+      if (!state.dirCache.has(targetRoot)) {
+        dirs = [
+          targetRoot,
+          ...existingPending.filter((d) => d !== targetRoot),
+          ...allDirs.filter((d) => d !== targetRoot && !pendingSet.has(d)),
+        ];
+      } else {
+        dirs = [...existingPending, ...allDirs.filter((d) => !pendingSet.has(d))];
+      }
+    } else {
+      dirs = allDirs;
+    }
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+    const nextCache = new Map();
+    const failedDirs = new Map();
+    const transientFailedDirs = [];
+    let remainingDirs = [];
+    let timedOut = false;
+    let rootFailed = false;
+    for (let i = 0; i < dirs.length; i++) {
+      if (!isCurrentReload()) return { ok: false, stale: true, timedOut, reloadSeq };
+      const d = dirs[i];
+      const remaining = deadline > 0 ? deadline - Date.now() : 0;
+      if (deadline > 0 && remaining <= 0) {
+        timedOut = true;
+        remainingDirs = dirs.slice(i);
+        if (d === targetRoot) rootFailed = true;
+        break;
+      }
+      const dirSeq = bumpDirFetchSeq(d);
       try {
-        await fetchDir(d);
-      } catch {
-        state.expandedDirs.delete(d);
+        const items = await fetchDir(d, {
+          root: targetRoot,
+          timeoutMs: remaining,
+          commitCache: false,
+          expectedReloadSeq: reloadSeq,
+          expectedDirSeq: dirSeq,
+        });
+        if (!isCurrentReload()) return { ok: false, stale: true, timedOut, reloadSeq };
+        nextCache.set(d, { items, dirSeq });
+      } catch (err) {
+        if (!isCurrentReload()) return { ok: false, stale: true, timedOut, reloadSeq };
+        if (err?.code === 'REQUEST_TIMEOUT') {
+          timedOut = true;
+          if (d === targetRoot && !state.dirCache.has(targetRoot)) {
+            rootFailed = true;
+            remainingDirs = dirs.slice(i);
+          } else {
+            if (d === targetRoot) rootFailed = true;
+            remainingDirs = [...dirs.slice(i + 1), d];
+          }
+          break;
+        }
+        const isPermanentMissingDir = err?.status === 404 || err?.status === 400 || err?.status === 403 || err?.status === 410;
+        if (d === targetRoot) {
+          rootFailed = true;
+          if (!isPermanentMissingDir && state.dirCache.has(targetRoot)) {
+            transientFailedDirs.push(d);
+            continue;
+          }
+          remainingDirs = dirs.slice(i);
+          break;
+        }
+        if (isPermanentMissingDir) {
+          failedDirs.set(d, dirSeq);
+        } else {
+          transientFailedDirs.push(d);
+        }
       }
     }
-    await renderTree();
+    if (!isCurrentReload()) {
+      return { ok: false, stale: true, timedOut, reloadSeq };
+    }
+    const resolvedInBatch = new Set();
+    for (const [d, dirSeq] of failedDirs) {
+      if (state.dirFetchSeq.get(d) === dirSeq) {
+        state.expandedDirs.delete(d);
+        resolvedInBatch.add(d);
+      }
+    }
+    const validDirs = new Set([targetRoot, ...state.expandedDirs]);
+    for (const cachedDir of [...state.dirCache.keys()]) {
+      if (!validDirs.has(cachedDir)) state.dirCache.delete(cachedDir);
+    }
+    const supersededPending = [];
+    for (const [d, { items, dirSeq }] of nextCache) {
+      if (state.dirFetchSeq.get(d) === dirSeq) {
+        state.dirCache.set(d, items);
+        state.dirCommittedSeq.set(d, dirSeq);
+        resolvedInBatch.add(d);
+      } else if (
+        (d === targetRoot || state.expandedDirs.has(d)) &&
+        ((state.dirCommittedSeq.get(d) || 0) <= dirSeq || state.pendingTreeDirs.includes(d))
+      ) {
+        supersededPending.push(d);
+      }
+    }
+    const outsideBatchPending = state.pendingTreeDirs.filter(
+      (d) => !resolvedInBatch.has(d) && (d === targetRoot || state.expandedDirs.has(d))
+    );
+    if (!isPendingResume) {
+      for (const d of state.expandedDirs) {
+        if (!resolvedInBatch.has(d) && !remainingDirs.includes(d) && (state.dirCommittedSeq.get(d) || 0) <= batchStartDirSeq) {
+          supersededPending.push(d);
+        }
+      }
+    }
+    const finalPending = [];
+    const seenPending = new Set();
+    for (const d of [...remainingDirs, ...transientFailedDirs, ...supersededPending, ...outsideBatchPending]) {
+      if (!seenPending.has(d)) {
+        seenPending.add(d);
+        finalPending.push(d);
+      }
+    }
+    state.pendingTreeDirs = finalPending;
+    let ok = !timedOut && !rootFailed && finalPending.length === 0;
+    state.watchTreeDirty = !ok;
+    if (state.dirCache.has(targetRoot) || rootFailed) {
+      const renderTimeoutMs = timeoutMs > 0 ? timeoutMs : getTreeTimeoutMs();
+      try {
+        await renderTree({
+          timeoutMs: renderTimeoutMs,
+          skipFetch: true,
+          expectedReloadSeq: reloadSeq,
+          expectedRoot: targetRoot,
+          rethrowTimeout: true,
+        });
+      } catch (err) {
+        if (err?.code === 'REQUEST_TIMEOUT') {
+          timedOut = true;
+          ok = false;
+          state.watchTreeDirty = true;
+        } else {
+          throw err;
+        }
+      }
+      if (!isCurrentReload()) {
+        return { ok: false, stale: true, timedOut, reloadSeq };
+      }
+    }
+    const stillPending = state.pendingTreeDirs.some((d) => d === targetRoot || state.expandedDirs.has(d));
+    const finalOk = ok && !timedOut && !stillPending;
+    state.watchTreeDirty = !finalOk;
+    if (finalOk && isCurrentReload()) {
+      state.treeCommittedSeq = Math.max(state.treeCommittedSeq, reloadSeq);
+    }
+    return { ok: finalOk, timedOut, reloadSeq };
   }
 
   let searchDebounce = null;
@@ -875,6 +1152,7 @@
     searchDebounce = setTimeout(renderTree, 180);
   });
   $('treeSearchClearBtn').addEventListener('click', () => {
+    if (searchDebounce) { clearTimeout(searchDebounce); searchDebounce = null; }
     $('treeSearchInput').value = '';
     state.searchQuery = '';
     $('treeSearchClearBtn').classList.add('is-hidden');
@@ -1703,14 +1981,27 @@
       return;
     }
 
-    if (pathKey(matchedRoot.path) !== pathKey(state.activeRoot)) {
+    const switchedRoot = pathKey(matchedRoot.path) !== pathKey(state.activeRoot);
+    if (switchedRoot) {
       state.activeRoot = matchedRoot.path;
       const sel = $('rootSelector');
       if (sel) sel.value = matchedRoot.path;
+      if (searchDebounce) { clearTimeout(searchDebounce); searchDebounce = null; }
+      state.treeReloadSeq += 1;
       state.expandedDirs.clear();
       state.dirCache.clear();
-      state.watchRev = 0;
+      state.dirFetchSeq.clear();
+      state.dirCommittedSeq.clear();
+      state.pendingTreeDirs = [];
+      state.watchRootInFlight.clear();
+      state.watchTreeDirty = false;
+      state.watchPollInFlight = false;
     }
+
+    const targetRoot = state.activeRoot;
+    let revealSeq = state.treeReloadSeq;
+    const timeoutMs = getTreeTimeoutMs();
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
 
     if (state.searchQuery) {
       $('treeSearchInput').value = '';
@@ -1731,43 +2022,81 @@
 
     // 逐级展开目标文件所在的所有父目录；遇到被忽略目录隐藏时自动放开一次重试
     let retriedWithIgnored = false;
-    while (true) {
-      let currentDir = state.activeRoot;
-      if (!state.dirCache.has(currentDir)) {
-        await fetchDir(currentDir);
+    const fetchRevealDir = async (dirPath) => {
+      const remaining = deadline > 0 ? deadline - Date.now() : 0;
+      if (deadline > 0 && remaining <= 0) {
+        const err = new Error('Tree reveal timeout');
+        err.code = 'REQUEST_TIMEOUT';
+        throw err;
       }
-      let missingPotentiallyIgnored = false;
-      for (const seg of dirSegments) {
-        const children = state.dirCache.get(currentDir) || [];
-        const dirItem = children.find((it) => it.isDir && segKey(it.name) === segKey(seg));
-        if (!dirItem) {
-          missingPotentiallyIgnored = true;
-          break;
-        }
-        state.expandedDirs.add(dirItem.path);
-        currentDir = dirItem.path;
+      const items = await fetchDir(dirPath, {
+        root: targetRoot,
+        timeoutMs: remaining,
+        expectedReloadSeq: revealSeq,
+      });
+      if (state.activeRoot !== targetRoot || state.treeReloadSeq !== revealSeq) {
+        const staleErr = new Error('Stale reveal');
+        staleErr.code = 'STALE_REVEAL';
+        throw staleErr;
+      }
+      return items;
+    };
+
+    try {
+      while (true) {
+        let currentDir = state.activeRoot;
         if (!state.dirCache.has(currentDir)) {
-          await fetchDir(currentDir);
+          await fetchRevealDir(currentDir);
         }
+        let missingPotentiallyIgnored = false;
+        for (const seg of dirSegments) {
+          const children = state.dirCache.get(currentDir) || [];
+          const dirItem = children.find((it) => it.isDir && segKey(it.name) === segKey(seg));
+          if (!dirItem) {
+            missingPotentiallyIgnored = true;
+            break;
+          }
+          state.expandedDirs.add(dirItem.path);
+          currentDir = dirItem.path;
+          if (!state.dirCache.has(currentDir)) {
+            await fetchRevealDir(currentDir);
+          }
+        }
+        if (!missingPotentiallyIgnored) {
+          const finalItems = state.dirCache.get(currentDir) || [];
+          const fileFound = finalItems.some(
+            (it) => pathKey(it.path) === targetKey || (!it.isDir && segKey(it.name) === segKey(targetFileName))
+          );
+          if (!fileFound) missingPotentiallyIgnored = true;
+        }
+        if (missingPotentiallyIgnored && !state.showIgnored && !retriedWithIgnored) {
+          retriedWithIgnored = true;
+          state.showIgnored = true;
+          $('toggleIgnoredBtn')?.classList.add('is-active');
+          revealSeq = ++state.treeReloadSeq;
+          state.dirCache.clear();
+          state.dirFetchSeq.clear();
+          state.dirCommittedSeq.clear();
+          state.watchTreeDirty = true;
+          state.pendingTreeDirs = [targetRoot, ...Array.from(state.expandedDirs)];
+          continue;
+        }
+        break;
       }
-      if (!missingPotentiallyIgnored) {
-        const finalItems = state.dirCache.get(currentDir) || [];
-        const fileFound = finalItems.some(
-          (it) => pathKey(it.path) === targetKey || (!it.isDir && segKey(it.name) === segKey(targetFileName))
-        );
-        if (!fileFound) missingPotentiallyIgnored = true;
+    } catch (err) {
+      if (err?.code === 'STALE_REVEAL' || state.activeRoot !== targetRoot || state.treeReloadSeq !== revealSeq) {
+        return;
       }
-      if (missingPotentiallyIgnored && !state.showIgnored && !retriedWithIgnored) {
-        retriedWithIgnored = true;
-        state.showIgnored = true;
-        $('toggleIgnoredBtn')?.classList.add('is-active');
-        state.dirCache.clear();
-        continue;
-      }
-      break;
+      state.watchTreeDirty = true;
+      const needed = [targetRoot, ...Array.from(state.expandedDirs)];
+      const seen = new Set(state.pendingTreeDirs);
+      state.pendingTreeDirs = [...state.pendingTreeDirs, ...needed.filter((d) => !seen.has(d))];
+      await renderTree({ skipFetch: true, expectedReloadSeq: revealSeq, expectedRoot: targetRoot });
+      return;
     }
 
-    await renderTree();
+    if (state.activeRoot !== targetRoot || state.treeReloadSeq !== revealSeq) return;
+    await renderTree({ skipFetch: true, expectedReloadSeq: revealSeq, expectedRoot: targetRoot });
     const targetRow = Array.from($('treeContainer').querySelectorAll('.ws-tree-row')).find(
       (r) => pathKey(r.dataset.path) === targetKey
     );
@@ -2937,19 +3266,143 @@
     }
   }
 
+  const DEGRADED_RECHECK_MS = 10000;
+  const WATCH_REQUEST_TIMEOUT_MS = 5000;
+
   async function pollWatchState() {
-    if (!state.activeRoot) return;
+    const { activeRoot, workspaceGen, roots, activeController, previewOpenSeq } = state;
+    const fileRoot = findContainingRoot(state.activeFile?.path)?.path;
+    const extraRoots = activeController?.getReferencedWorkspaceRoots?.() || [];
+    const targets = new Set([activeRoot, fileRoot, ...extraRoots].filter(Boolean));
+    if (!targets.size) return;
+    if (state.watchPollWorkspaceGen !== workspaceGen) {
+      state.watchRootInFlight.clear();
+    }
+    const readyTargets = [...targets].filter((r) => !state.watchRootInFlight.has(r));
+    if (readyTargets.length === 0) return;
+    const current = () => workspaceGen === state.workspaceGen && roots === state.roots &&
+      activeRoot === state.activeRoot && previewOpenSeq === state.previewOpenSeq &&
+      activeController === state.activeController && fileRoot === findContainingRoot(state.activeFile?.path)?.path;
+    const pollSeq = ++state.watchPollSeq;
+    state.watchPollWorkspaceGen = workspaceGen;
+    const launched = new Map();
+    for (const root of readyTargets) {
+      const reqSeq = (state.watchRootReqSeq.get(root) || 0) + 1;
+      state.watchRootReqSeq.set(root, reqSeq);
+      state.watchRootInFlight.add(root);
+      launched.set(root, reqSeq);
+    }
+    state.watchPollInFlight = state.watchRootInFlight.size > 0;
+    const timeoutMs = Number(global.WS_WATCH_TIMEOUT_MS) > 0 ? Number(global.WS_WATCH_TIMEOUT_MS) : WATCH_REQUEST_TIMEOUT_MS;
     try {
-      const data = await getJson(
-        `/api/workspace/watch-state?root=${encodeURIComponent(state.activeRoot)}`
-      );
-      if (data?.success && Number.isFinite(data.rev)) {
-        if (state.watchRev && data.rev !== state.watchRev) {
-          await reloadExpandedDirs();
+      const results = await Promise.all(readyTargets.map(async (root) => {
+        const since = state.watchRevs.get(root);
+        const reqSeq = launched.get(root);
+        const params = new URLSearchParams({ root });
+        if (since > 0) params.set('sinceRev', since);
+        const ctrl = typeof global.AbortController === 'function' ? new global.AbortController() : null;
+        let timer = null;
+        try {
+          const reqPromise = getJson('/api/workspace/watch-state?' + params, ctrl ? { signal: ctrl.signal } : {}).catch(() => null);
+          const timeoutPromise = new Promise((resolve) => {
+            timer = setTimeout(() => {
+              try { ctrl?.abort(); } catch {}
+              resolve(null);
+            }, timeoutMs);
+          });
+          const data = await Promise.race([reqPromise, timeoutPromise]);
+          return { root, since, reqSeq, data };
+        } finally {
+          if (timer) clearTimeout(timer);
         }
-        state.watchRev = data.rev;
+      }));
+      if (!current()) return;
+
+      const valid = results.filter(({ root, reqSeq, data }) =>
+        state.watchRootReqSeq.get(root) === reqSeq &&
+        data?.success &&
+        Number.isFinite(data.rev) &&
+        (!data.root || pathKey(data.root) === pathKey(root))
+      );
+      const activeRootValid = valid.some(({ root }) => root === activeRoot);
+      const activeRootChanged = valid.some(({ root, since, data }) => root === activeRoot && since != null && since !== data.rev);
+      if (activeRootChanged || (activeRootValid && state.watchTreeDirty)) {
+        for (const [root, reqSeq] of launched.entries()) {
+          if (root !== activeRoot && state.watchRootReqSeq.get(root) === reqSeq) {
+            state.watchRootInFlight.delete(root);
+          }
+        }
+        state.watchPollInFlight = state.watchRootInFlight.size > 0;
+        const reloadRes = await reloadExpandedDirs({
+          timeoutMs: getTreeTimeoutMs(),
+          resume: !activeRootChanged,
+        });
+        // Never acknowledge revisions that a switched preview did not receive.
+        if (!current()) return;
+        if (!reloadRes?.stale) {
+          state.watchTreeDirty = !reloadRes?.ok || state.pendingTreeDirs.some((d) => d === activeRoot || state.expandedDirs.has(d));
+        } else if (reloadRes.reloadSeq && state.treeCommittedSeq < reloadRes.reloadSeq) {
+          state.watchTreeDirty = true;
+          if (activeRootChanged) {
+            const allDirs = [activeRoot, ...Array.from(state.expandedDirs)];
+            const existing = state.pendingTreeDirs.filter((d) => d === activeRoot || state.expandedDirs.has(d));
+            const seen = new Set(existing);
+            state.pendingTreeDirs = [...existing, ...allDirs.filter((d) => !seen.has(d))];
+          }
+        }
       }
-    } catch {}
+      const changedPaths = new Set();
+      let overflow = false, degraded = false, notify = false, degradedRecheck = false;
+      const now = Date.now();
+      for (const { root, since, reqSeq, data } of valid) {
+        if (state.watchRootReqSeq.get(root) !== reqSeq) continue;
+        const changed = since != null && since !== data.rev;
+        const wasDegraded = state.watchDegraded.get(root) || false;
+        const isDegraded = Boolean(data.degraded);
+        const recovered = wasDegraded && !isDegraded;
+        const recheck = wasDegraded !== isDegraded || (isDegraded &&
+          now - state.watchLastDegradedCheck.get(root) >= DEGRADED_RECHECK_MS);
+        if (recheck) state.watchLastDegradedCheck.set(root, now);
+        state.watchDegraded.set(root, isDegraded);
+        state.watchRevs.set(root, data.rev);
+        if (since == null || (since === 0 && changed) || data.rev < since || data.overflow || recovered) {
+          overflow = true;
+        }
+        if (recheck && isDegraded) {
+          degradedRecheck = true;
+          notify = true;
+        }
+        if (changed) {
+          notify = true;
+          if (Array.isArray(data.changedPaths)) for (const path of data.changedPaths) changedPaths.add(path);
+        }
+        degraded ||= isDegraded;
+      }
+      if (state.watchPollWorkspaceGen === workspaceGen) {
+        for (const [root, reqSeq] of launched.entries()) {
+          if (state.watchRootReqSeq.get(root) === reqSeq) {
+            state.watchRootInFlight.delete(root);
+          }
+        }
+        state.watchPollInFlight = state.watchRootInFlight.size > 0;
+      }
+      if (notify || overflow) {
+        await activeController?.onWorkspaceFilesChanged?.({
+          changedPaths: [...changedPaths], overflow, degraded: degradedRecheck || (overflow && degraded),
+        });
+      }
+    } catch (err) {
+      console.warn('Workspace watch refresh failed:', err);
+    } finally {
+      if (state.watchPollWorkspaceGen === workspaceGen) {
+        for (const [root, reqSeq] of launched.entries()) {
+          if (state.watchRootReqSeq.get(root) === reqSeq) {
+            state.watchRootInFlight.delete(root);
+          }
+        }
+        state.watchPollInFlight = state.watchRootInFlight.size > 0;
+      }
+    }
   }
 
   // ---------- Workspace Synchronization ----------
@@ -2984,6 +3437,18 @@
       const workspaceChanged = prevWsKey !== nextWsKey;
       state.roots = roots;
       if (rootsChanged) {
+        state.watchRevs.clear();
+        state.watchDegraded.clear();
+        state.watchLastDegradedCheck.clear();
+        state.watchRootInFlight.clear();
+        state.watchRootReqSeq.clear();
+        state.treeReloadSeq += 1;
+        state.dirFetchSeq.clear();
+        state.dirCommittedSeq.clear();
+        if (searchDebounce) { clearTimeout(searchDebounce); searchDebounce = null; }
+        state.pendingTreeDirs = [];
+        state.watchTreeDirty = false;
+        state.watchPollInFlight = false;
         for (const file of [...state.openTabs, state.activeFile]) {
           if (!file) continue;
           file.accessScope = '';
@@ -3010,11 +3475,10 @@
         state.activeRoot = state.roots[0]?.path || '';
         state.expandedDirs.clear();
         state.dirCache.clear();
-        state.watchRev = 0;
       }
       if (state.activeRoot) sel.value = state.activeRoot;
 
-      await reloadExpandedDirs();
+      await reloadExpandedDirs({ timeoutMs: getTreeTimeoutMs() });
       if (workspaceChanged || state.tabsHydratedWorkspaceKey !== nextWsKey) {
         const qs = new URLSearchParams(location.search);
         const hasInitialFile =
@@ -3035,10 +3499,17 @@
 
   $('rootSelector').addEventListener('change', async (e) => {
     state.activeRoot = e.target.value;
+    state.treeReloadSeq += 1;
+    state.dirFetchSeq.clear();
+    state.dirCommittedSeq.clear();
+    if (searchDebounce) { clearTimeout(searchDebounce); searchDebounce = null; }
     state.expandedDirs.clear();
     state.dirCache.clear();
-    state.watchRev = 0;
-    await reloadExpandedDirs();
+    state.pendingTreeDirs = [];
+    state.watchRootInFlight.clear();
+    state.watchTreeDirty = false;
+    state.watchPollInFlight = false;
+    await reloadExpandedDirs({ timeoutMs: getTreeTimeoutMs() });
   });
 
   $('globalRefreshBtn').addEventListener('click', async () => {

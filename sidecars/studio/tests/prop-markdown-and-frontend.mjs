@@ -45,6 +45,7 @@ export async function runMarkdownAndFrontendProperties(baseSeed) {
     url: 'http://127.0.0.1/',
     runScripts: 'outside-only',
   });
+  dom.window.TextDecoder = TextDecoder;
 
   try {
     const ctx = dom.getInternalVMContext();
@@ -311,6 +312,121 @@ export async function runMarkdownAndFrontendProperties(baseSeed) {
         `Forbidden dialog in ${jsFile} (sandboxed iframe blocks native dialogs; use inline UI confirmation instead)`
       );
     }
+
+    // 11. WSShared text format-preserving round-trip & strict UTF-8 decoder invariants
+    suite.forAll(
+      'WSShared.applyNormalizedTextEdit preserves BOM, unchanged mixed EOLs, and round-trips appended edits',
+      Arb.tuple(
+        Arb.elements([false, true]),
+        Arb.array(Arb.tuple(Arb.string({ minLen: 0, maxLen: 12 }), Arb.elements(['\r\n', '\n', '\r'])), { minLen: 1, maxLen: 6 }),
+        Arb.string({ minLen: 1, maxLen: 5 })
+      ),
+      ([hasBom, lineSpecs, suffix]) => {
+        const body = lineSpecs.map(([txt, eol], idx) => (idx < lineSpecs.length - 1 ? txt + eol : txt)).join('');
+        const raw = (hasBom ? '\uFEFF' : '') + body;
+        const decoded = shared.decodeTextBytes(Buffer.from(raw, 'utf8'));
+        assert.equal(decoded.isValidUtf8, true);
+        assert.equal(decoded.hasBom, hasBom);
+        assert.equal(decoded.text, raw);
+
+        const fmt = shared.createTextFormatState(raw, { hasBom: decoded.hasBom });
+        const taVal = shared.toTextareaValue(raw, fmt);
+        assert.equal(taVal.includes('\r'), false);
+        assert.equal(taVal.startsWith('\uFEFF'), false);
+
+        const nextRaw = shared.applyNormalizedTextEdit(raw, taVal + suffix, fmt);
+        assert.equal(nextRaw, raw + suffix);
+        const twiceRaw = shared.applyNormalizedTextEdit(nextRaw, shared.toTextareaValue(nextRaw, fmt) + '!', fmt);
+        assert.equal(twiceRaw, raw + suffix + '!');
+
+        // Split between distinct characters, with a non-default break immediately after the line.
+        const trailing = fmt.defaultEol === '\n' ? '\r\n' : '\n';
+        const before = raw + 'bc' + trailing;
+        const split = shared.applyNormalizedTextEdit(before, taVal + 'b\nc\n', fmt);
+        assert.equal(split, raw + 'b' + fmt.defaultEol + 'c' + trailing);
+        assert.equal(shared.applyNormalizedTextEdit(split, taVal + 'bc\n', fmt), before);
+        assert.equal(shared.applyNormalizedTextEdit(before, taVal + 'bc' + suffix + '\n', fmt),
+          raw + 'bc' + suffix + trailing);
+
+        // Multi-step explicit-span edits + ordered historyUndo/historyRedo against an independent raw-token model
+        const tokenizeRawBody = (text) => {
+          const tokens = [];
+          for (let i = 0; i < text.length; i++) {
+            if (text[i] === '\r' && text[i + 1] === '\n') {
+              tokens.push('\r\n');
+              i += 1;
+            } else {
+              tokens.push(text[i]);
+            }
+          }
+          return tokens;
+        };
+        const modelApply = (rawText, start, end, repNorm) => {
+          const bom = fmt.hasBom && rawText.startsWith('\uFEFF') ? '\uFEFF' : '';
+          const body = bom ? rawText.slice(1) : rawText;
+          const tokens = tokenizeRawBody(body);
+          let ins = repNorm.replace(/\n/g, fmt.defaultEol);
+          const left = tokens.slice(0, start).join('');
+          const right = tokens.slice(end).join('');
+          if (ins.length > 0) {
+            if (left.endsWith('\r') && ins.startsWith('\n')) ins = '\r' + ins;
+            if (ins.endsWith('\r') && right.startsWith('\n')) ins = ins + '\n';
+          } else if (left.endsWith('\r') && right.startsWith('\n')) {
+            ins = '\r';
+          }
+          return bom + left + ins + right;
+        };
+
+        let curRaw = raw;
+        let modelRaw = raw;
+        let curTa = taVal;
+        const modelHistory = [];
+        const modelRedo = [];
+        const ops = [
+          [0, 0, '\n', 'insertText'],
+          [Math.floor(curTa.length / 2), Math.floor(curTa.length / 2), '\n\n' + suffix, 'insertFromPaste'],
+          [0, Math.min(2, curTa.length), '', 'deleteContentBackward'],
+          [Math.floor(curTa.length / 3), Math.min(curTa.length, Math.floor(curTa.length / 3) + 1), '\n', 'insertText'],
+        ];
+        for (const [from, to, rep, inputType] of ops) {
+          const s = Math.min(from, curTa.length);
+          const e = Math.max(s, Math.min(to, curTa.length));
+          const nextTa = curTa.slice(0, s) + rep + curTa.slice(e);
+          const expectedRaw = nextTa === curTa ? modelRaw : modelApply(modelRaw, s, e, rep);
+          if (nextTa !== curTa) {
+            modelHistory.push({ raw: modelRaw, ta: curTa });
+            modelRedo.length = 0;
+          }
+          curRaw = shared.applyNormalizedTextEdit(curRaw, nextTa, fmt, {
+            beforeStart: s,
+            beforeEnd: e,
+            afterStart: s + rep.length,
+            afterEnd: s + rep.length,
+            inputType,
+          });
+          modelRaw = expectedRaw;
+          assert.equal(curRaw, modelRaw);
+          assert.equal(shared.toTextareaValue(curRaw, fmt), nextTa);
+          curTa = nextTa;
+        }
+        while (modelHistory.length > 0) {
+          const prevSnap = modelHistory.pop();
+          modelRedo.push({ raw: modelRaw, ta: curTa });
+          curRaw = shared.applyNormalizedTextEdit(curRaw, prevSnap.ta, fmt, { inputType: 'historyUndo' });
+          modelRaw = prevSnap.raw;
+          curTa = prevSnap.ta;
+          assert.equal(curRaw, modelRaw);
+        }
+        while (modelRedo.length > 0) {
+          const nextSnap = modelRedo.pop();
+          curRaw = shared.applyNormalizedTextEdit(curRaw, nextSnap.ta, fmt, { inputType: 'historyRedo' });
+          modelRaw = nextSnap.raw;
+          curTa = nextSnap.ta;
+          assert.equal(curRaw, modelRaw);
+        }
+      },
+      { runs: 250 }
+    );
   } finally {
     dom.window.close();
   }

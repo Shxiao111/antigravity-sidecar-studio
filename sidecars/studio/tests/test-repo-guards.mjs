@@ -211,6 +211,31 @@ function runRepoGuards() {
   assert.match(cssRules('styles.css', '.ws-md-body .ws-md-code-scroll-spacer'), /height:\s*1px\s*;/);
   checks += 1;
 
+  // 14. ESM CLI entry points must not use raw import.meta.url.endsWith(...)
+  const entryScanRoots = [join(REPO_ROOT, 'scripts'), STUDIO_DIR];
+  for (const scanRoot of entryScanRoots) {
+    const stack = [scanRoot];
+    while (stack.length > 0) {
+      const dir = stack.pop();
+      if (!existsSync(dir)) continue;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.isFile() && /\.(?:mjs|js)$/i.test(entry.name) && full !== __filename) {
+          const src = readFileSync(full, 'utf8');
+          assert.doesNotMatch(
+            src,
+            /\bimport\.meta\.url\.endsWith\s*\(/,
+            `Forbidden raw import.meta.url.endsWith() in ${full}; use pathToFileURL/fileURLToPath instead.`
+          );
+        }
+      }
+    }
+  }
+  checks += 1;
+
   console.log(`[repo-guards] ALL PASSED (${checks} checks)`);
 }
 

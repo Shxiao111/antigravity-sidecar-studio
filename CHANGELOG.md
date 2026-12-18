@@ -4,6 +4,19 @@
 
 本文件记录 Sidecar Studio（`antigravity-sidecar-studio`）所有正式版本的主要变更。各版本离线整合包与 SHA-256 校验信息请前往对应的 [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases) 页面获取。
 
+## [v1.6.7](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.7) (2026-12-18)
+
+- **非 UTF-8 写入防护与换行/BOM 无损往返**：
+  - **严格 UTF-8 校验与只读降级**：后端 `GET /api/file/read` 与 `POST /api/file/save` 新增严格 UTF-8 校验（`encoding === 'utf8'` 时若目标文件为非 UTF-8 编码或超过 128 MiB，返回 HTTP `422` / `UNSUPPORTED_ENCODING`）；前端对非 UTF-8 文本/Markdown 文件自动降级为只读预览并展示中英双语横幅提示（`text.unsupportedEncoding`），防止误保存损坏原文件。
+  - **无损行尾与 BOM 往返**：`text-viewer.js` 与 `diff-review.js` 在编辑、保存与差异对比全链路中完整保留原始 `CRLF` / `LF` / `CR` 换行符与 UTF-8 BOM。
+- **文本编辑器状态同步与随机压力验证**：
+  - 修复前后端编辑与撤销/重做状态同步问题，并通过上万次随机编辑及撤销/重做压力测试验证。
+- **Markdown 分屏生命周期加固与本地图片刷新**：
+  - **分屏内存与 O(1) 引用回收**：修复分屏高频重绘导致的 `mountedEntries` 累积与已退役 `blob:` URL 滞留，并以 O(1) 引用计数替代批量恢复时的全量 `document.images` / 缓存扫描。
+  - **自动增量失效与手动刷新**：接入 `WorkspaceWatcher` 路径级增量失效与溢出重新核对（含并发上限 4、超时重试与快照竞态防护），并在 Markdown 工具栏新增「刷新图片」按钮，刷新时保留编辑草稿、选区与焦点。
+- **测试可靠性与覆盖率扩展**：
+  - 修复 `run-property-tests.mjs` 失败状态传播问题，抽取共用 JSDOM 测试底座 `studio-harness.mjs` 并新增 `test-text-encoding-and-roundtrip.mjs`；全量覆盖扩展至 95 项单测/集成测试与 45 项属性测试（11,337 组用例）。
+
 ## [v1.6.6](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.6) (2026-12-16)
 
 - **Markdown 本地图片预览与细分占位提示（Issue #14）**：

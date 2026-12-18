@@ -139,6 +139,28 @@ function readRawSlice(filePath, maxBytes) {
   }
 }
 
+function hasNonUtf8Bom(buf) {
+  if (!buf || buf.length < 2) return false;
+  if (
+    buf.length >= 4 &&
+    ((buf[0] === 0xff && buf[1] === 0xfe && buf[2] === 0x00 && buf[3] === 0x00) ||
+      (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0xfe && buf[3] === 0xff))
+  ) {
+    return true;
+  }
+  return (buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff);
+}
+
+function isValidUtf8TextBuffer(buf) {
+  if (hasNonUtf8Bom(buf)) return false;
+  try {
+    new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function loadSdk() {
   try {
     return await import('sidecar_sdk');
@@ -636,10 +658,12 @@ export function createStudioServer({
     (data) => {
       try {
         const rootPath = security.assertAllowedRoot(data?.root || '');
+        const parsedSince = Number(data?.sinceRev);
+        const sinceRev = Number.isInteger(parsedSince) && parsedSince > 0 ? parsedSince : 0;
         return jsonResponse(ResponseClass, {
           success: true,
           root: rootPath,
-          ...watcher.getState(rootPath),
+          ...watcher.getState(rootPath, { sinceRev }),
         });
       } catch (err) {
         return handleApiError(ResponseClass, err);
@@ -894,6 +918,20 @@ export function createStudioServer({
 
         let buf;
         if (encoding === 'utf8') {
+          const oversized = currentSt.size > MAX_RAW_FILE_BYTES;
+          if (oversized || !isValidUtf8TextBuffer(readFileSync(target))) {
+            return jsonResponse(
+              ResponseClass,
+              {
+                success: false,
+                code: 'UNSUPPORTED_ENCODING',
+                error: oversized
+                  ? '目标文件超过 128 MiB，无法完整验证 UTF-8 编码，已拒绝写回'
+                  : '目标文件不是有效的 UTF-8 编码，已拒绝写回以防损坏原文件',
+              },
+              422
+            );
+          }
           const rawBytes = Buffer.byteLength(data.content, 'utf8');
           if (rawBytes > MAX_RAW_FILE_BYTES) {
             return jsonResponse(
@@ -2556,6 +2594,90 @@ async function runSelfTests() {
     });
     assert.equal(rForceWithVer.status, 200);
     assert.equal(readFileSync(verFile, 'utf8'), 'confirmed-force');
+
+    // 10b-2. S1 server-side guard: refuse utf8 save over non-UTF-8 files (GBK, invalid UTF-8, UTF-16 LE BOM)
+    for (const [name, rawHex] of [
+      ['gbk-guard.md', 'd6d0cec40d0a61'],
+      ['invalid-utf8.txt', 'fffefd8081'],
+      ['utf16le-guard.txt', 'fffe61000a00'],
+    ]) {
+      const guardPath = join(wsDir, name);
+      const rawBuf = Buffer.from(rawHex, 'hex');
+      writeFileSync(guardPath, rawBuf);
+      const guardStat = await (await fetch(`${base}/api/file/stat?path=${encodeURIComponent(guardPath)}`)).json();
+      const guardSave = await fetch(`${base}/api/file/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+        body: JSON.stringify({
+          path: guardPath,
+          content: 'replaced',
+          encoding: 'utf8',
+          baseMtimeMs: guardStat.mtimeMs,
+          baseVersion: guardStat.version,
+        }),
+      });
+      assert.equal(guardSave.status, 422, `${name} must return 422`);
+      const guardJson = await guardSave.json();
+      assert.equal(guardJson.code, 'UNSUPPORTED_ENCODING');
+      assert.equal(readFileSync(guardPath).equals(rawBuf), true, `${name} bytes must stay unchanged`);
+    }
+
+    // Place an invalid byte beyond the read limit, with a valid ASCII prefix.
+    const oversized = join(wsDir, 'oversized-guard.txt');
+    writeFileSync(oversized, 'text');
+    truncateSync(oversized, MAX_RAW_FILE_BYTES);
+    writeFileSync(oversized, Buffer.from([0xff]), { flag: 'a' });
+    const oversizedStat = await (await fetch(base + '/api/file/stat?path=' + encodeURIComponent(oversized))).json();
+    for (const force of [false, true]) {
+      const response = await fetch(base + '/api/file/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Sidecar-Token': token },
+        body: JSON.stringify({
+          path: oversized, content: 'replaced', encoding: 'utf8', force,
+          baseVersion: oversizedStat.version, expectedConflictVersion: oversizedStat.version,
+        }),
+      });
+      assert.equal(response.status, 422, 'oversized UTF-8 save, force=' + force);
+      assert.equal((await response.json()).code, 'UNSUPPORTED_ENCODING');
+      assert.equal(statSync(oversized).size, MAX_RAW_FILE_BYTES + 1);
+      const fd = openSync(oversized, 'r');
+      try {
+        const tail = Buffer.alloc(1);
+        assert.equal(readSync(fd, tail, 0, 1, MAX_RAW_FILE_BYTES), 1);
+        assert.equal(tail[0], 0xff);
+      } finally {
+        closeSync(fd);
+      }
+    }
+
+    // 10b-3. Settle creation and the 150 ms debounce before each independent watch baseline.
+    const watchImg = join(wsDir, 'watch-test.png');
+    const replacement = join(wsDir, 'replacement.png');
+    writeFileSync(watchImg, 'original');
+    writeFileSync(replacement, 'replacement');
+    const watchState = async (sinceRev = 0) => {
+      const query = new URLSearchParams({ root: wsDir, sinceRev });
+      const result = await (await fetch(base + '/api/workspace/watch-state?' + query)).json();
+      assert.equal(result.success, true);
+      return result;
+    };
+    for (const [operation, mutate] of [
+      ['overwrite', () => writeFileSync(watchImg, 'overwritten')],
+      ['atomic rename', () => renameSync(replacement, watchImg)],
+    ]) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const baseline = await watchState();
+      assert.equal((await watchState(baseline.rev + 100)).overflow, true, 'revision rollback');
+      mutate();
+      let observed;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        observed = await watchState(baseline.rev);
+        if (observed.rev > baseline.rev && (observed.overflow || observed.changedPaths.includes(watchImg))) break;
+      }
+      assert.ok(observed.rev > baseline.rev, operation + ' must advance watcher revision');
+      assert.ok(observed.overflow || observed.changedPaths.includes(watchImg), operation + ': ' + JSON.stringify(observed));
+    }
 
     // 10c. High 7 & Medium 4: Stale workspace generation & token-authenticated POST /api/doc/convert
     const curGen = studio.security.getGeneration();

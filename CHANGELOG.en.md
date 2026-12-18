@@ -4,6 +4,19 @@
 
 All notable changes to Sidecar Studio (`antigravity-sidecar-studio`) are documented here. Prebuilt offline archives and SHA-256 checksums for each release are available on [GitHub Releases](https://github.com/burnerous/antigravity-sidecar-studio/releases).
 
+## [v1.6.7](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.7) (2026-12-18)
+
+- **Non-UTF-8 write protection & lossless EOL/BOM round-trip**:
+  - **Strict UTF-8 validation & read-only fallback**: Added strict UTF-8 validation to `GET /api/file/read` and `POST /api/file/save` (returning HTTP `422` / `UNSUPPORTED_ENCODING` when saving to an existing non-UTF-8 or >128 MiB file); frontend automatically switches non-UTF-8 text/Markdown files to read-only preview with a bilingual warning banner (`text.unsupportedEncoding`).
+  - **Lossless line-ending & BOM preservation**: `text-viewer.js` and `diff-review.js` preserve original `CRLF` / `LF` / `CR` line endings and UTF-8 BOM across editing, saving, and Diff Review.
+- **Deterministic text editor & undo/redo state sync**:
+  - Fixed frontend/backend edit state synchronization and verified with randomized edit and undo/redo stress tests.
+- **Markdown split-view lifecycle hardening & local image refresh**:
+  - **O(1) URL & entry lifecycle**: Fixed `mountedEntries` retention and retired `blob:` URL cleanup across split-view redraws, mode switches, and controller teardown, replacing quadratic `document.images` / cache scans during bulk recovery with O(1) reference tracking.
+  - **Automatic invalidation & manual refresh**: Wired `WorkspaceWatcher` path invalidation and overflow `/api/file/stat` revalidation (bounded concurrency, timeout retries, and snapshot guards), plus a Markdown toolbar **Refresh Images** button preserving editor draft, selection, and focus.
+- **Test reliability & expanded coverage**:
+  - Fixed failure exit propagation in `run-property-tests.mjs`, extracted reusable `studio-harness.mjs`, added `test-text-encoding-and-roundtrip.mjs`, and expanded coverage to 95 unit/integration tests and 45 property tests (11,337 cases).
+
 ## [v1.6.6](https://github.com/burnerous/antigravity-sidecar-studio/releases/tag/v1.6.6) (2026-12-16)
 
 - **Markdown local image preview & differentiated placeholders (Issue #14)**:

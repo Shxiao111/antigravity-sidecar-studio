@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync, watch } from 'node:fs';
-import { extname, join, relative } from 'node:path';
+import { extname, join, relative, resolve } from 'node:path';
 import { isUnderRoot, localPathToUri, normalizeCase } from './security.mjs';
 
 export const DEFAULT_IGNORED_NAMES = new Set([
@@ -314,6 +314,10 @@ export class WorkspaceWatcher {
       active: false,
       retries,
       degraded: false,
+      pendingPaths: new Set(),
+      pendingOverflow: false,
+      needsOverflowOnRecover: false,
+      history: [],
     };
     this.#watchers.set(key, entry);
     this.#attachWatcher(key, entry);
@@ -324,24 +328,57 @@ export class WorkspaceWatcher {
     this.#closeWatcherOnly(entry);
     try {
       const w = watch(entry.rootPath, { recursive: true }, (_eventType, filename) => {
-        if (filename && isIgnoredWatchPath(filename)) return;
+        if (filename) {
+          const rel = String(filename);
+          if (isIgnoredWatchPath(rel)) return;
+          if (!entry.pendingOverflow) {
+            if (entry.pendingPaths.size >= 256) {
+              entry.pendingOverflow = true;
+            } else {
+              entry.pendingPaths.add(resolve(entry.rootPath, rel));
+            }
+          }
+        } else {
+          entry.pendingOverflow = true;
+        }
         if (entry.timer) clearTimeout(entry.timer);
         entry.timer = setTimeout(() => {
           entry.timer = null;
           entry.rev += 1;
           entry.lastChangedAt = Date.now();
+          entry.history.push({
+            rev: entry.rev,
+            paths: [...entry.pendingPaths],
+            overflow: entry.pendingOverflow,
+          });
+          if (entry.history.length > 64) {
+            entry.history.splice(0, entry.history.length - 64);
+          }
+          entry.pendingPaths.clear();
+          entry.pendingOverflow = false;
         }, 150);
       });
       w.on('error', () => {
         if (this.#watchers.get(key) !== entry) return;
         entry.active = false;
+        entry.needsOverflowOnRecover = true;
         this.#closeWatcherOnly(entry);
         this.#scheduleRetry(key, entry);
       });
       entry.watcher = w;
       entry.active = true;
+      if (entry.needsOverflowOnRecover) {
+        entry.needsOverflowOnRecover = false;
+        entry.rev += 1;
+        entry.lastChangedAt = Date.now();
+        entry.history.push({ rev: entry.rev, paths: [], overflow: true });
+        if (entry.history.length > 64) {
+          entry.history.splice(0, entry.history.length - 64);
+        }
+      }
     } catch {
       entry.active = false;
+      entry.needsOverflowOnRecover = true;
       this.#scheduleRetry(key, entry);
     }
   }
@@ -386,20 +423,43 @@ export class WorkspaceWatcher {
     this.#closeWatcherOnly(entry);
   }
 
-  getState(rootPath) {
+  getState(rootPath, { sinceRev = 0 } = {}) {
     const key = normalizeCase(rootPath);
     const entry = this.#watchers.get(key);
     if (!entry) {
-      return { rev: 0, lastChangedAt: 0, active: false, degraded: false };
+      return {
+        rev: 0,
+        lastChangedAt: 0,
+        active: false,
+        degraded: false,
+        changedPaths: [],
+        overflow: false,
+      };
     }
-    if (!entry.active && !entry.degraded && !entry.retryTimer && entry.retries < 3) {
+    if (!entry.active && !entry.retryTimer && !entry.degraded && entry.retries < 3) {
       this.#scheduleRetry(key, entry);
+    }
+    const baseRev = Number.isInteger(sinceRev) && sinceRev > 0 ? sinceRev : 0;
+    let overflow = baseRev > entry.rev;
+    const changed = new Set();
+    if (baseRev > 0 && baseRev < entry.rev) {
+      if (!entry.history.length || entry.history[0].rev > baseRev + 1) {
+        overflow = true;
+      } else {
+        for (const h of entry.history) {
+          if (h.rev <= baseRev) continue;
+          if (h.overflow) overflow = true;
+          for (const p of h.paths) changed.add(p);
+        }
+      }
     }
     return {
       rev: entry.rev,
       lastChangedAt: entry.lastChangedAt,
       active: entry.active,
       degraded: entry.degraded,
+      changedPaths: [...changed],
+      overflow,
     };
   }
 

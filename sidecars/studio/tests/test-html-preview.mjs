@@ -238,7 +238,7 @@ test('editable HTML renders by default and reuses source, editing, split, save, 
   editor.dispatchEvent(new window.KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true, cancelable: true }));
   await delay(0);
   assert.equal(saved[0].encoding, 'utf8');
-  assert.equal(saved[0].content, editor.value);
+  assert.equal(saved[0].content, '\uFEFF' + editor.value);
   click('Copy All Text');
   assert.equal(copied[0], editor.value);
   assert.equal(viewer.jumpToAnchor({ startLine: 2 }), true);
